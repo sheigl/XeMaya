@@ -5,7 +5,10 @@
   * a file whose routed experts the engine has no GPU kernel for is not `ready` (#3), and IQ1_S experts are runnable;
   * qwen4exp at Qwen 4's shape is listed as Qwen 4, never as Qwen3.8, and not offered to start;
   * the Engram table: found in its own shard, or chosen from an engram/ folder when that shard is absent (--ple), and
-    a table of another slot, width or type refused with the reason.
+    a table of another slot, width or type refused with the reason; Q6_K fits a 256-wide DeepSeek row, not Qwen 4's
+    128-wide one;
+  * the Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ3_S shape is ready with MXFP4 experts, the Q6_K Engram shard and the
+    mmap-expert arguments, and its server config records `arch`.
 
     python3 -m unittest tools/xemaya/test_catalog.py -v
 """
@@ -66,6 +69,15 @@ def qwen4_meta(n_embd=2048, blocks=41, nextn=1, heads=16, **extra):
          "qwen4exp.attention.head_count": heads, "qwen4exp.context_length": 1048576,
          "qwen4exp.embedding_length_per_layer_input": 128, "qwen4exp.ple.layers": [1],
          "qwen4exp.ple.head_vocab_sizes": [100, 200, 186], "tokenizer.ggml.pre": "qwen4"}
+    m.update(extra)
+    return m
+
+
+def deepseek1214_meta(**extra):
+    m = {"general.architecture": "deepseek41", "general.name": "DeepSeek-V4.1-Flash-1214", "general.version": 1214,
+         "deepseek41.block_count": 40, "deepseek41.embedding_length": 5120, "deepseek41.context_length": 1048576,
+         "deepseek41.embedding_length_per_layer_input": 256, "deepseek41.ple.layers": [1, 14],
+         "deepseek41.ple.head_vocab_sizes": [100, 200, 186]}
     m.update(extra)
     return m
 
@@ -153,6 +165,58 @@ class Describe(unittest.TestCase):
                    + experts(3, "IQ3_XXS", "IQ3_XXS", "MXFP4", 5120, 2304, 384))
         d = self.describe(f)
         self.assertTrue(d["ready"], d["missing"])
+
+    def test_deepseek_1214_header_is_ready(self):
+        root = self.root / "DeepSeek-V4.1-Flash-1214-GGUF" / "UD-IQ3_S"
+        stem = "DeepSeek-V4.1-Flash-1214-UD-IQ3_S"
+        first = root / f"{stem}-00001-of-00008.gguf"
+        write_gguf(first, {**deepseek1214_meta(), **split(0, 8, 1043)}, [])   # metadata-only shard 1
+        write_gguf(root / f"{stem}-00002-of-00008.gguf", split(1, 8, 1043),
+                   experts(0, "MXFP4", "MXFP4", "MXFP4", 5120, 2304, 384)
+                   + experts(1, "Q3_K", "Q3_K", "MXFP4", 5120, 2304, 384)
+                   + experts(2, "IQ2_S", "IQ2_S", "MXFP4", 5120, 2304, 384)
+                   + experts(3, "IQ3_XXS", "IQ3_XXS", "MXFP4", 5120, 2304, 384))
+        for n in range(3, 8):
+            write_gguf(root / f"{stem}-{n:05d}-of-00008.gguf", split(n - 1, 8, 1043), [])
+        write_gguf(root / f"{stem}-00008-of-00008.gguf", split(7, 8, 1043),
+                   [("per_layer_token_embd.weight", [256, 512], "Q6_K")])
+        configs = self.root / "configs"
+        tok = configs / "xemaya-deepseek-v4.1-flash-1214-ud-iq3-s" / "tokenizer"
+        tok.mkdir(parents=True)
+        (tok / "tokenizer.json").write_text("{}")
+        d = catalog.describe(first, configs, str(self.engine))
+        self.assertTrue(d["ready"], d["missing"])
+        self.assertEqual(d["id"], "xemaya-deepseek-v4.1-flash-1214-ud-iq3-s")
+        self.assertEqual(d["quantization"], "IQ3_S")
+        self.assertEqual(d["files"], 8)
+        self.assertEqual(d["architecture"], "deepseek41")
+        self.assertEqual(d["engram"]["shard"], 8)
+        self.assertEqual(d["engram"]["type"], "Q6_K")
+        self.assertEqual(d["engram"]["dims"], [256, 512])
+        self.assertTrue(d["engram"]["own"])
+        self.assertTrue(d["capabilities"]["tools"])
+        self.assertTrue(d["capabilities"]["reasoning"])
+        args = d["engine_args"]
+        self.assertEqual(args[:2], ["--native", str(first)])
+        self.assertIn("--mmap-experts", args)
+        for flag, value in (("--layer-split", "auto"), ("--expert-cache", "auto"), ("--spec", "0")):
+            i = args.index(flag)
+            self.assertEqual(args[i:i + 2], [flag, value])
+        cfg = catalog.server_config(d, self.engine)
+        self.assertEqual(cfg["arch"], "deepseek41")
+        self.assertEqual(cfg["model_name"], d["id"])
+        self.assertEqual(cfg["args"], args)
+        self.assertEqual(cfg["tokenizer"], str(tok))
+        self.assertEqual(cfg["cwd"], str(tok.parent))
+
+    def test_q6_k_engram_table_is_compatible_only_at_256_wide(self):
+        def table(width):
+            return {"tensors": [{"name": "per_layer_token_embd.weight", "dims": [width, 512], "type": "Q6_K"}],
+                    "meta": split(1)}
+
+        why = catalog.engram_check(table(128), qwen4_meta(), "qwen4exp", 2, 1)
+        self.assertEqual(why, "Q6_K has blocks of 256 values and cannot store a row of 128")
+        self.assertEqual(catalog.engram_check(table(256), deepseek1214_meta(), "deepseek41", 2, 1), "")
 
     def test_qwen38_shape_is_qwen38(self):
         f = self.root / "q38" / "Q-00001-of-00001.gguf"

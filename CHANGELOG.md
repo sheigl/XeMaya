@@ -6,6 +6,18 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 
 ## Unreleased
 
+### Added
+
+- **Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ3_S support.** MXFP4 (GGUF type 39) routed experts in the GPU expert
+  kernels (decode grouped, prompt dequant/GEMM and mmvq), host block geometry/dequantization and the catalog mirror
+  (CPU lane through ggml's MXFP4 traits); the catalog accepts the file's 256-wide Q6_K Engram table while still
+  refusing Q6_K for Qwen 4's 128-wide table, launches `deepseek41` with `--mmap-experts --expert-cache auto`, and
+  writes `arch` into server configs. The server handles the 1214 prompt format on OpenAI, Anthropic and Responses
+  routes: reasoning effort 1–100 and named levels, preserved mid-conversation system messages, parallel DSML calls,
+  DSML template tool/reasoning/parallel capability detection, and a 1214 template fixture. The server's 1214
+  handling is checked against official golden prompts and fixtures; the engine changes are checked by host tests,
+  synthetic CPU-device parity tests and real-header catalog checks. No GPU model run was made.
+
 ### Fixed
 
 - **A stop in the middle of a prompt** (SIGTERM or SIGINT) parks the engine's own threads, drains the GPUs' queues and

@@ -48,11 +48,13 @@ FAMILIES = {
                 "calls ran through the server.",
         "args": ["--layer-split", "auto"]},
     "deepseek41": {
-        "family": "deepseek-v4.1", "label": "DeepSeek-V4.1", "state": "verified", "tools": False, "reasoning": False,
+        "family": "deepseek-v4.1", "label": "DeepSeek-V4.1", "state": "verified", "tools": True, "reasoning": True,
         "vision": False, "draft": False,
-        "note": "Checked against llama.cpp on three Arc cards (16 of 16 on both references). The server reads the "
-                "model's DSML tool calls, checked without a model only; thinking is not qualified.",
-        "args": ["--layer-split", "auto", "--spec", "0"]},
+        "note": "Checked against llama.cpp on three Arc cards (16 of 16 on both references). The server's DeepSeek "
+                "prompt handling (DSML tool calls, reasoning effort, mid-conversation system turns and the 1214 "
+                "template) is checked with templates, fixtures and the mock engine without a GPU model run; "
+                "DeepSeek-V4.1-Flash-1214 GPU behaviour is unverified.",
+        "args": ["--layer-split", "auto", "--mmap-experts", "--expert-cache", "auto", "--spec", "0"]},
     "qwen4exp": {
         "family": "qwen3.8", "label": "Qwen3.8", "state": "verified", "tools": True, "reasoning": True,
         "vision": False, "draft": True,
@@ -93,11 +95,12 @@ QWEN4 = {
     "requires": "a server check of the plain engine's Qwen 4 path (qwen4exp at {shape}; xemaya/QWEN4.md)"}
 # The Engram (per-layer n-gram) table: one tensor, in a shard of its own in the two-shard layout (unsloth's Qwen 4,
 # ISTA-DASLab's DeepSeek-V4.1).  Read by row from the file mapping, never put in VRAM.  Its row is 128 values (Qwen 4)
-# or the Engram head width (DeepSeek-V4.1), so only types with blocks of 32 or fewer values can store it: the
-# K-quants (256) cannot (unsloth's engram README), and the engine reads it through ggml's host dequantizers.
+# or the Engram head width (256 for DeepSeek-V4.1), and ENGRAM_TYPES maps each type to its block size in values: a type
+# stores the row only when its block size divides the row width, so the K-quants' 256-value blocks store DeepSeek's
+# 256-wide row but not Qwen 4's 128-wide one.  The engine reads it through ggml's host dequantizers.
 ENGRAM_TENSOR = "per_layer_token_embd.weight"
 ENGRAM_TYPES = {"F32": 1, "F16": 1, "BF16": 1, "Q8_0": 32, "Q5_0": 32, "Q5_1": 32, "Q4_0": 32, "Q4_1": 32,
-                "IQ4_NL": 32}
+                "IQ4_NL": 32, "Q6_K": 256}
 # The table chosen when the model's own is absent (XEMAYA_ENGRAM_TYPES overrides, most preferred first): Q8_0 is
 # within 0.5% of BF16 at half its size and is the one table two instances of different quants can share.
 ENGRAM_PREFERENCE = ["Q8_0", "Q5_1", "IQ4_NL", "BF16"]
@@ -255,11 +258,14 @@ def engram_check(table, meta, arch, n_shards, slot):
     if len(ts) != 1 or ts[0]["name"] != ENGRAM_TENSOR:
         return f"not an Engram table (holds {len(ts)} tensors)"
     t = ts[0]
-    if t["type"] not in ENGRAM_TYPES:
+    block = ENGRAM_TYPES.get(t["type"])
+    if block is None:
         return f"its type {t['type']} cannot store the table or has no host dequantizer"
     width, rows = engram_width(meta, arch), engram_rows(meta, arch)
     if width and int(t["dims"][0]) != width:
         return f"rows of {t['dims'][0]} values, the model reads {width}"
+    if width % block:
+        return f"{t['type']} has blocks of {block} values and cannot store a row of {width}"
     # the heads' vocabularies end to end, padded (Qwen 4's to a multiple of 512: 160,003,086 -> 160,003,584 rows)
     if rows and not rows <= int(t["dims"][1]) < rows + 4096:
         return f"{t['dims'][1]} rows, the model's n-gram heads need {rows}"
@@ -412,7 +418,8 @@ def describe(first, configs, engine):
 
 def server_config(model, engine):
     return {"exe": str(engine), "args": model["engine_args"], "cwd": str(pathlib.Path(model["tokenizer"]).parent),
-            "tokenizer": model["tokenizer"], "model_name": model["id"], "hybrid_file": model["hybrid_file"]}
+            "tokenizer": model["tokenizer"], "model_name": model["id"], "arch": model["architecture"],
+            "hybrid_file": model["hybrid_file"]}
 
 
 UNIT = """[Unit]

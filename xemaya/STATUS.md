@@ -11,6 +11,37 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-17: Unsloth DeepSeek-V4.1-Flash-1214 (UD-IQ3_S): MXFP4 experts, 1214 prompt format and catalog (no GPU run)
+
+- **What:** support for the Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ3_S file (8 shards, 423.6 GB; metadata-only shard 1,
+  Q6_K Engram table in shard 8):
+  - MXFP4 (GGUF type 39): block geometry and host dequantization (`gguf_reader.hpp`, `dequant.*`); GPU expert kernels
+    in `src/kernels/xe/iq_kernels.cpp` (`Split<39>`/`Fmt<39>` from llama.cpp CUDA's `vec_dot_mxfp4_q8_1`, `dq_mxfp4`,
+    prompt dequant/GEMM and mmvq) with mixed Q3_K/IQ2_S/IQ3_XXS/MXFP4 pairs; the prompt FP16 dequant wrappers
+    (`dequant_bf16.cpp`, `iq_only`) accept type 39; the CPU lane uses ggml-cpu's traits; the catalog mirror accepts
+    MXFP4 and validates an Engram table's row width against its block size (256-wide DeepSeek row accepts Q6_K,
+    Qwen 4's 128-wide table still rejects it).
+  - Serve 1214 prompt format: `deepseek_effort_kwargs` (integer 1–100; named low 50, high 75, max 100 and aliases),
+    mid-conversation system messages kept on OpenAI, Anthropic and Responses paths, DSML templates report tools and
+    parallel tool calls, multiple DSML invokes parse as parallel calls, `is_deepseek41`/`is_deepseek_1214` detection,
+    the pack template kept when valid and an official 1214 template fixture
+    (`serve/fixtures/deepseek41/chat_template_1214.jinja`) when a 1214 pack template is missing or invalid.
+  - Catalog/config/launcher: `deepseek41` args add `--mmap-experts --expert-cache auto`, `tools` and `reasoning` are
+    marked with the prompt-format qualification above, server configs carry `arch`; the generated user config and
+    tokenizer folder for the Unsloth file exist in the XeMaya configs directory and the wrapper launcher is
+    `run-xemaya-deepseek-v4.1-flash-1214-unsloth-ud-iq3-s.sh`. Production llama-swap config was not changed.
+- **Checked:** engine commits `30248eb79` (MXFP4 geometry/dequant), `f34e713d7` and `13116ff1b` (MXFP4 kernels and
+  prompt wrappers), `3f6a859c5` (1214 serve format); dev build through the wrapper `build.sh` passed 20 of 20 tests on
+  the OpenCL CPU device, including four synthetic MXFP4 expert parity tests; `/usr/bin/python3 -m pytest` serve+tools
+  passed 1020 tests, 24 skipped, 7014 subtests (S3 tree), and the S4 focused run (`test_catalog.py`,
+  `test_deepseek_1214.py`, `test_dsml.py`) 71 passed, 65 subtests; real 1214 header/catalog check: 8 files,
+  `ready: true`, Engram shard 8 type Q6_K (256 x 768,022,850), no missing expert kernels, generated config
+  `arch`/args verified, tokenizer extracted with `tokenizer.json`/`vocab.json`/`chat_template.jinja`, official 1214
+  golden prompts 1 and 5 byte-exact on the fixture and the pack template (S3 quality check), effort/mid-system/DSML
+  probes pass.
+- **Unverified:** any GPU run of this file or the new MXFP4 expert kernels (no GPU lease or run this pass); full-model
+  load and serving, speed, and GPU quantized behaviour remain unverified.
+
 ## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
 
 - **What:** `xe_gpu_from_xe2()` in `src/core/device.cpp` read `drm_xe_gt::ip_ver_major`, which Ubuntu 24.04's
