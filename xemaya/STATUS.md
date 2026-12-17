@@ -29,21 +29,30 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   - Catalog/config/launcher: `deepseek41` args add `--mmap-experts --expert-cache auto`, `tools` and `reasoning` are
     marked with the prompt-format qualification above, server configs carry `arch`; the generated user config and
     tokenizer folder for the Unsloth file exist in the XeMaya configs directory and the wrapper launcher is
-    `run-xemaya-deepseek-v4.1-flash-1214-unsloth-ud-iq3-s.sh`. Production llama-swap config was not changed.
+    `run-xemaya-deepseek-v4.1-flash-1214-unsloth-ud-iq3-s.sh`.
 - **Checked:** engine commits `30248eb79` (MXFP4 geometry/dequant), `f34e713d7` and `13116ff1b` (MXFP4 kernels and
-  prompt wrappers), `3f6a859c5` (1214 serve format); dev build through the wrapper `build.sh` passed 20 of 20 tests on
-  the OpenCL CPU device, including four synthetic MXFP4 expert parity tests; `/usr/bin/python3 -m pytest` serve+tools
-  passed 1020 tests, 24 skipped, 7014 subtests (S3 tree), and the S4 focused run (`test_catalog.py`,
-  `test_deepseek_1214.py`, `test_dsml.py`) 71 passed, 65 subtests; real 1214 header/catalog check: 8 files,
-  `ready: true`, Engram shard 8 type Q6_K (256 x 768,022,850), no missing expert kernels, generated config
-  `arch`/args verified, tokenizer extracted with `tokenizer.json`/`vocab.json`/`chat_template.jinja`, official 1214
-  golden prompts 1 and 5 byte-exact on the fixture and the pack template (S3 quality check), effort/mid-system/DSML
-  probes pass. Final S5 run on `c73a62902`: serve pytest 1007 passed, 24 skipped, 7012 subtests and tools test
-  modules 320 passed, 6 skipped, 366 subtests; with the real Unsloth files the generated config and extracted
-  tokenizer resolve, the extracted `chat_template.jinja` bytes equal the GGUF template, golden 1214 cases 1 and 5
-  render byte-exact and tokenize (548 and 74 tokens) with round-trip; lint tools were unavailable, GPU unverified.
-- **Unverified:** any GPU run of this file or the new MXFP4 expert kernels (no GPU lease or run this pass); full-model
-  load and serving, speed, and GPU quantized behaviour remain unverified.
+  prompt wrappers), `3f6a859c5` (1214 serve format) and `c73a62902` (catalog, Q6_K Engram validation, `deepseek41`
+  arch); dev build through the wrapper `build.sh` at `13116ff1b` passed 20 of 20 tests on the OpenCL CPU device,
+  including four synthetic MXFP4 expert parity tests; serve+tools pytest passed 1020 tests, 24 skipped, 7014 subtests
+  (S3 tree), and the S4 focused run (`test_catalog.py`, `test_deepseek_1214.py`, `test_dsml.py`) 71 passed, 65
+  subtests; real 1214 header/catalog check: 8 files, `ready: true`, Engram shard 8 type Q6_K (256 x 768,022,850), no
+  missing expert kernels, generated config `arch`/args verified, tokenizer extracted with
+  `tokenizer.json`/`vocab.json`/`chat_template.jinja`, official 1214 golden prompts 1 and 5 byte-exact on the fixture
+  and the pack template (S3 quality check), effort/mid-system/DSML probes pass. S5 verification commit `528b18825`
+  (code at `c73a62902`), followed by this documentation commit: full serve pytest 1007 passed, 24 skipped, 7012
+  subtests; focused tools run (`test_catalog` and tokenizer) 30 passed, 9 skipped; all tools pytest modules 320
+  passed, 6 skipped, 366 subtests with `STRATA_GGUF_PY`; with the real Unsloth files the catalog is `ready: true`
+  (8 files) with Engram shard 8 Q6_K, the generated config and extracted tokenizer resolve, the extracted
+  `chat_template.jinja` bytes equal the GGUF template, official golden 1214 cases 1 and 5 render byte-exact and
+  tokenize (548 and 74 tokens) with round-trip, and special tokens encode as single ids. Lint prerequisites:
+  `flake8`, `ruff`, `mypy`, `shellcheck`, `cppcheck`, `cmake-lint`, `mdl`, `lychee`, `codespell`, `gitleaks`, `reuse`,
+  `stylelint`, `eslint` and `tidy` are not installed; clang-tidy was skipped (no `build/free/compile_commands.json`)
+  and `license_class.py` was skipped (upstream tag `v0.2.8` not fetched); the gitleaks lines in the lint log are
+  missing-binary notices, not secrets.
+- **Unverified:** any GPU run of this file or the new MXFP4 expert kernels (no GPU run this pass); full-model load and
+  serving, speed, and GPU quantized behaviour remain unverified.
+- **Limits:** `effort_position: "end"` is not DeepSeek-aware (the default `start` is used); vision and DSpark are
+  excluded; production llama-swap config was untouched; final merge/deploy pending.
 
 ## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
 
