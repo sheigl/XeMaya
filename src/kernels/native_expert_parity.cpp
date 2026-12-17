@@ -25,6 +25,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "ggml-cpu.h"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include "ggml.h"
@@ -39,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <string>
 #include <vector>
@@ -552,6 +554,40 @@ static int check_synthetic(const std::string& arg, void* s, bool had = false) {
     };
     failures += dequant_check(gu, blob.data(), FF * H, "gate");
     failures += dequant_check(dt, blob.data() + f.down_off, H * FF, "down");
+    // The prompt path's public dequant wrappers (plain_prompt.cpp's FP16 experts, gemm.cpp): MXFP4 must route
+    // through dequant_f32/dequant_f16 at the geometry the prompt passes.
+    auto wrapper_dequant_check = [&](int t, const uint8_t* src, int64_t rows, int64_t cols, const char* what) {
+        const int64_t n = rows * cols;
+        const size_t bytes = (size_t) rows * ggml_row_size((ggml_type) t, cols);
+        std::vector<float> want((size_t) n), got_f((size_t) n);
+        std::vector<uint16_t> got_h((size_t) n);
+        ggml_get_type_traits((ggml_type) t)->to_float(src, want.data(), n);
+        void* d_src = par::alloc_bytes(bytes);
+        auto* d_f = static_cast<float*>(par::alloc_bytes((size_t) n * 4));
+        auto* d_h = static_cast<uint16_t*>(par::alloc_bytes((size_t) n * 2));
+        par::copy_bytes_in(d_src, src, bytes);
+        try {
+            strata::kernels::dequant_f32(t, d_src, 0, rows, cols, d_f, s);
+            strata::kernels::dequant_f16(t, d_src, 0, rows, cols, d_h, s);
+        } catch (const std::exception& e) {
+            std::printf("          %s %s dequant_f32/f16 threw: %s\n", what, ggml_type_name((ggml_type) t), e.what());
+            return 1;
+        }
+        par::sync();
+        par::copy_bytes_out(got_f.data(), d_f, (size_t) n * 4);
+        par::copy_bytes_out(got_h.data(), d_h, (size_t) n * 2);
+        size_t differ_f = 0, differ_h = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            differ_f += float_bits(got_f[(size_t) i]) != float_bits(want[(size_t) i]);
+            differ_h += got_h[(size_t) i] != (uint16_t) ggml_fp32_to_fp16(want[(size_t) i]);
+        }
+        std::printf("          %s %s dequant_f32/f16 vs ggml to_float/FP16: %zu, %zu of %lld values differ\n", what,
+                    ggml_type_name((ggml_type) t), differ_f, differ_h, (long long) n);
+        return (differ_f || differ_h) ? 1 : 0;
+    };
+    if (gu == 39)
+        failures += wrapper_dequant_check(gu, blob.data(), cpu::native_mixed_gu(f) ? FF : 2 * FF, H, "gate+up");
+    if (dt == 39) failures += wrapper_dequant_check(dt, blob.data() + f.down_off, H, FF, "down");
     std::printf("native_expert_parity --synthetic %s: %d failures\n", arg.c_str(), failures);
     return failures ? 1 : 0;
 }
