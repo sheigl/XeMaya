@@ -87,16 +87,20 @@ class ChatTemplate:
         # </tool_call>`, read through GlmCallRewriter; the thinking always opened, its effort low, high or max
         # DeepSeek-V4.1's templates: a call is a `<｜DSML｜ calls>` block, read through serve/dsml.py's DsmlOutputParser
         self.call_form = "glm" if "<arg_key>" in self.source else "dsml" if "｜DSML｜" in self.source else "qwen"
+        self.deepseek = self.call_form == "dsml"
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
     def _thinking_levels(self) -> dict:
         """The thinking levels this template takes, by their own names, and the one a request that names none gets
-        (/health's "thinking", the web page's buttons): GLM-5.3-Flash's low, high and max; Harmony's (llm-jp-4.1's)
-        low, medium and high, medium its default; Qwen3.8-Flash-Next's low, medium and high (xhigh); a template that
-        only turns its thinking on and off, on; none at all, no levels."""
+        (/health's "thinking", the web page's buttons): GLM-5.3-Flash's low, high and max; DeepSeek-V4.1's low 50,
+        medium/high 75 and max 100; Harmony's (llm-jp-4.1's) low, medium and high, medium its default;
+        Qwen3.8-Flash-Next's low, medium and high (xhigh); a template that only turns its thinking on and off, on;
+        none at all, no levels."""
         if self.call_form == "glm":
             return {"levels": ["none", "low", "high", "max"], "default": "max"}
+        if self.call_form == "dsml":
+            return {"levels": ["none", "low", "medium", "high", "max"], "default": "high"}
         if self.harmony:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
         if "reasoning_effort" in self.source:
@@ -172,6 +176,23 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
+            if self.call_form == "dsml":
+                got = []
+                for name, body in re.findall(
+                        r'<｜DSML｜\s*invoke\s+name="(strata_caps_call_\d+)">(.*?)'
+                        r'</｜DSML｜\s*invoke>', prompt, re.S):
+                    args = {}
+                    for key, flag, raw in re.findall(
+                            r'<｜DSML｜\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?>(.*?)'
+                            r'</｜DSML｜\s*parameter>', body, re.S):
+                        if flag == "false":
+                            try:
+                                raw = json.loads(raw)
+                            except ValueError:
+                                return False
+                        args[key] = raw
+                    got.append({"name": name, "arguments": args})
+                return got == calls and all(reply in prompt for reply in replies)
             if self.call_form == "glm":
                 found = re.findall(r"<tool_call>(strata_caps_call_\d+.*?)</tool_call>", prompt, re.S)
                 bodies = [glm_call_body(b) for b in found]
@@ -187,9 +208,14 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", form_tag)),
+        if self.call_form == "dsml":
+            supports_tools = (all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description"))
+                              and re.search(r"<｜DSML｜\s*(?:tool_|function_)?calls>", tool_prompt) is not None)
+        else:
+            form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
+            supports_tools = all(s in tool_prompt for s in
+                                 ("strata_caps_call_0", "strata_caps_description", "<tool_call>", form_tag))
+        return {"supports_tools": supports_tools,
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -233,13 +259,48 @@ def effort_kwargs(value) -> dict:
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
 
-def budget_effort(tokens) -> dict:
-    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high."""
+# DeepSeek-V4.1-Flash-1214's levels: low 50, high 75, max 100; medium maps like high and xhigh/maximum like max
+# (the template itself maps xhigh to 75, so generic EFFORT's max->xhigh would lose DeepSeek's max).
+DEEPSEEK_EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                   "low": "low", "medium": "high", "high": "high",
+                   "xhigh": "max", "max": "max", "maximum": "max"}
+
+
+def deepseek_effort_kwargs(value) -> dict:
+    """DeepSeek-V4.1-Flash-1214's reasoning effort as given by a client -> the template's kwargs.  An integer from 1
+    to 100 is the model's effort hint written into the prompt (not a token cap); the named levels map low 50, high
+    75 and max 100, and thinking off has no numeric level.  Unknown values are a 400, not a crash."""
+    if value is None or value == "":
+        return {}
+    if value is False:
+        return {"enable_thinking": False}
+    if type(value) is int:
+        if value < 1:
+            raise ValueError("DeepSeek reasoning_effort must be an integer from 1 to 100")
+        if value > 100:
+            raise ValueError(f"DeepSeek reasoning_effort must be between 1 and 100, not {value}: reasoning_effort is "
+                             "the model's 1-100 effort level, not a token budget")
+        return {"reasoning_effort": value}
+    if not isinstance(value, str):
+        raise ValueError("DeepSeek reasoning_effort must be an integer from 1 to 100 or a named effort: none, low, "
+                         "high or max")
+    key = value.strip().lower()
+    if key not in DEEPSEEK_EFFORT:
+        raise ValueError(f"unknown reasoning effort {value!r}: use an integer from 1 to 100, or none, low, high or "
+                         "max")
+    level = DEEPSEEK_EFFORT[key]
+    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+
+
+def budget_effort(tokens, deepseek: bool = False) -> dict:
+    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else xhigh.  For
+    DeepSeek the levels map through its names (medium -> high 75, xhigh -> max 100)."""
     try:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "xhigh"}
+    level = "low" if n < 2048 else "medium" if n < 8192 else "xhigh"
+    return deepseek_effort_kwargs(level) if deepseek else {"reasoning_effort": level}
 
 
 # A file a request sends (Chat's "file", Responses' "input_file", an Anthropic PDF document as converted by
@@ -697,8 +758,10 @@ def _chat_tool(t):
                            "properties": {"input": {"type": "string", "description": "the raw input"}}}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `deepseek` (a DSML template):
+    use DeepSeek's 1-100 effort level mapping, keep mid-conversation system/developer turns as system messages, and
+    keep the tool-call ids the template orders parallel results by."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -729,6 +792,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 [{"type": "text", "text": f"{name}: "}] + list(said or [])
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
+            if deepseek and m.get("tool_call_id") is not None:
+                out["tool_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
         raw = m.get("tool_calls")
@@ -738,15 +803,21 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             calls = []
             for c in _object_list(raw, "tool_calls"):
                 if c.get("type") == "custom" and isinstance(c.get("custom"), dict):
-                    calls.append({"function": {"name": c["custom"].get("name"),
-                                               "arguments": {"input": str(c["custom"].get("input") or "")}},
-                                  "_call_id": c.get("id")})
+                    call = {"function": {"name": c["custom"].get("name"),
+                                         "arguments": {"input": str(c["custom"].get("input") or "")}},
+                            "_call_id": c.get("id")}
+                    if deepseek and c.get("id") is not None:
+                        call["id"] = c.get("id")
+                    calls.append(call)
                     continue
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))},
-                              "_call_id": c.get("id")})
+                call = {"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))},
+                        "_call_id": c.get("id")}
+                if deepseek and c.get("id") is not None:
+                    call["id"] = c.get("id")
+                calls.append(call)
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
@@ -759,18 +830,20 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                    and isinstance(t.get("custom"), dict) and isinstance(t["custom"].get("name"), str)]
     tools = listed or None
     kwargs = {}
+    effort_in = deepseek_effort_kwargs if deepseek else effort_kwargs
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req["reasoning"] if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
-    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+    kwargs.update(effort_in(given if given is not None and given != "" else reasoning.get("effort")))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+            kwargs.update(effort_in(v))
+    # DeepSeek templates take a mid-conversation system message as its own `<｜System｜>` turn
+    return _env_to_user(messages if deepseek else _late_system_to_user(messages)), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -871,11 +944,13 @@ def _anthropic_documents(content, path: str):
     return out
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True,
+                          deepseek: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31 (the
     config's "anthropic_thinking": "model"); False renders it without thinking, Anthropic's rule (#278, the server's
-    default "on_request")."""
+    default "on_request").  `deepseek` (a DSML template): use DeepSeek's 1-100 effort levels, keep mid-conversation
+    system messages as system, and keep the tool-call ids the template orders parallel results by."""
     messages = []
     system = req.get("system")
     if system:
@@ -910,8 +985,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 if signed is not None:
                     reasoning.append(signed)
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))},
-                              "_call_id": block.get("id")})
+                call = {"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))},
+                        "_call_id": block.get("id")}
+                if deepseek and block.get("id") is not None:
+                    call["id"] = block.get("id")
+                calls.append(call)
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.  Its tool_use_id
@@ -922,7 +1000,10 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 if block.get("is_error") is True:   # the tool failed: the model is told so, not only its text
                     result = "Error: " + result if isinstance(result, str) else \
                         [{"type": "text", "text": "Error: "}] + list(result or [])
-                messages.append({"role": "tool", "content": result, "_call_id": block.get("tool_use_id")})
+                message = {"role": "tool", "content": result, "_call_id": block.get("tool_use_id")}
+                if deepseek and block.get("tool_use_id") is not None:
+                    message["tool_call_id"] = block.get("tool_use_id")
+                messages.append(message)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -951,10 +1032,12 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         req["reasoning_budget_tokens"] = bt
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
-    elif effort:
+    elif effort and not deepseek:
         kwargs.update(effort_kwargs(effort))
+    elif deepseek and effort is not None and effort != "":
+        kwargs.update(deepseek_effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
-        kwargs.update(budget_effort(thinking["budget_tokens"]))
+        kwargs.update(budget_effort(thinking["budget_tokens"], deepseek))
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
         # The server's default (the config's "anthropic_thinking": "on_request"; "model" thinks as 0.1.31 did, for
         # a client that never asks).  Anthropic's thinking is opt-in. Claude Code's helper calls (a session title,
@@ -963,7 +1046,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    # DeepSeek templates take a mid-conversation system message as its own `<｜System｜>` turn
+    return _env_to_user(messages if deepseek else _late_system_to_user(messages)), tools, kwargs
 
 
 def anthropic_format(req: dict):

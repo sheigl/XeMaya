@@ -7571,7 +7571,8 @@ def make_handler(svc: Service):
                                       or isinstance(v, float) and not v.is_integer()):
                     raise ValueError(f"{key} must be a whole number")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
+            deepseek = getattr(svc.template, "call_form", "") == "dsml"
+            messages, tools, kw = openai_to_messages(req, deepseek=deepseek)
             require_messages(messages)   # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
@@ -7847,8 +7848,10 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
-            messages = responses_api.input_messages(        # an earlier answer's image is kept for edit_image
-                req, (lambda d: f"/v1/images/files/{svc.images.keep(d)}") if svc.images is not None else None)
+            deepseek = getattr(svc.template, "call_form", "") == "dsml"
+            messages = responses_api.input_messages(
+                req, (lambda d: f"/v1/images/files/{svc.images.keep(d)}") if svc.images is not None else None,
+                deepseek=deepseek)
             tools, names, skipped = responses_api.request_tools(req)
             # OpenAI's hosted image_generation tool: this server's image tools, run here (serve/images.py)
             self.image_tools = None
@@ -7889,7 +7892,7 @@ def make_handler(svc: Service):
                 skipped = [k for k in skipped if k != "image_generation"]
             else:
                 image_names = []
-            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, deepseek=deepseek)
             messages = responses_api.verbosity_messages(req, messages)
             if req.get("truncation") not in (None, "auto", "disabled"):
                 raise ResponsesError('truncation is "auto" or "disabled"', "truncation")
@@ -7990,7 +7993,8 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            deepseek = getattr(svc.template, "call_form", "") == "dsml"
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, deepseek=deepseek)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the request itself: no tools offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools, getattr(svc.template, "call_form", "qwen"))
@@ -8013,7 +8017,8 @@ def make_handler(svc: Service):
                 raise ValueError("max_tokens: a whole number of 1 or more is required")
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            deepseek = getattr(svc.template, "call_form", "") == "dsml"
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, deepseek=deepseek)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
@@ -8782,10 +8787,46 @@ MODEL_CARD_SAMPLING = {
 }
 
 
+def _config_model_paths(cfg: dict) -> list[str]:
+    """The lower-cased model name and file paths a config names: model_name, the tokenizer folder, and the model
+    files passed as arguments (--native, --pack, --ple, --tokenizer, or any path-like value)."""
+    out = []
+    for key in ("model_name", "tokenizer"):
+        value = cfg.get(key)
+        if isinstance(value, str) and value:
+            out.append(value.lower())
+    args = cfg.get("args")
+    if isinstance(args, list):
+        flags = ("--native", "--pack", "--ple", "--tokenizer")
+        for i, arg in enumerate(args):
+            if not isinstance(arg, str):
+                continue
+            low = arg.lower()
+            if low in flags and i + 1 < len(args) and isinstance(args[i + 1], str) and args[i + 1]:
+                out.append(args[i + 1].lower())
+            elif "=" in low and low.split("=", 1)[0] in flags:
+                out.append(low.split("=", 1)[1])
+            elif not low.startswith("-") and ("/" in low or "\\" in low or low.endswith((".gguf", ".jinja"))):
+                out.append(low)
+    return out
+
+
 def is_deepseek41(cfg: dict) -> bool:
-    """Whether a config's model is DeepSeek-V4.1 (its own chat template and DSML tool calls): the architecture the
-    config names, else the model's name."""
-    return (cfg.get("arch") or "") == "deepseek41" or str(cfg.get("model_name") or "").lower().startswith("deepseek-v4.1")
+    """Whether a config's model is DeepSeek-V4.1 (its own chat template and DSML tool calls): the architecture or
+    version the config names, else the model's name or paths it is given (`--native`, tokenizer, ...)."""
+    if str(cfg.get("arch") or "").lower() == "deepseek41":
+        return True
+    if str(cfg.get("model_version") or "") == "1214":
+        return True
+    return any("deepseek-v4.1" in p or "deepseek41" in p or ("1214" in p and "deepseek" in p)
+               for p in _config_model_paths(cfg))
+
+
+def is_deepseek_1214(cfg: dict) -> bool:
+    """Whether a config's model is the 1214 DeepSeek-V4.1 release: its version field or a name/path containing 1214."""
+    if str(cfg.get("model_version") or "") == "1214":
+        return True
+    return any("1214" in p for p in _config_model_paths(cfg))
 
 
 def card_family(cfg: dict) -> str | None:
@@ -9068,9 +9109,10 @@ def main() -> int:
     # Community License and so in third_party/nonfree (XeStrata runs without that folder)
     tpl = tpath / "chat_template.jinja"
     if is_deepseek41(cfg):
-        # the V4.1 model's own template; a pack that ships V4-Flash's (another spelling of the call block) gets this one
+        # the V4.1 model's own template; a pack that ships V4-Flash's (another spelling of the call block) gets the
+        # V4.1 template, the 1214 one for a 1214 model and the older one otherwise
         from serve import dsml
-        tpl, swapped = dsml.pick_template(tpl)
+        tpl, swapped = dsml.pick_template(tpl, model_1214=is_deepseek_1214(cfg))
         if swapped:
             print("[strata] this pack's chat template spells the tool-call block differently from the V4.1 model's; "
                   "using the V4.1 template so tool calls come back as real calls", flush=True)

@@ -227,6 +227,7 @@ class DsmlOutputParser(OutputParser):
 
 
 FIXTURE_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "deepseek41" / "chat_template.jinja"
+FIXTURE_1214_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "deepseek41" / "chat_template_1214.jinja"
 
 
 def v41_template_ok(text: str) -> bool:
@@ -237,18 +238,20 @@ def v41_template_ok(text: str) -> bool:
     return " calls>" in text
 
 
-def pick_template(pack_template: Path | None) -> tuple[Path, bool]:
-    """(the template file to render with, True when it replaced a pack template that spells the call block otherwise)."""
+def pick_template(pack_template: Path | None, model_1214: bool = False) -> tuple[Path, bool]:
+    """(the template file to render with, True when it replaced a pack template that spells the call block otherwise).
+    A 1214 pack without a usable template gets the official 1214 template; earlier V4.1 packs keep the old fixture."""
+    fallback = FIXTURE_1214_TEMPLATE if model_1214 else FIXTURE_TEMPLATE
     if pack_template is not None and pack_template.exists():
         try:
             if v41_template_ok(pack_template.read_text(encoding="utf-8")):
                 return pack_template, False
         except OSError:
-            return pack_template, False
+            return (fallback, True) if model_1214 else (pack_template, False)
         except UnicodeError:
-            return FIXTURE_TEMPLATE, True
-        return FIXTURE_TEMPLATE, True
-    return FIXTURE_TEMPLATE, False
+            return fallback, True
+        return fallback, True
+    return fallback, False
 
 
 def to_dsml_force(force: str | None) -> str | None:

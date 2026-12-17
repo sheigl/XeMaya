@@ -32,7 +32,8 @@ import uuid
 from typing import Any
 from urllib.parse import unquote
 
-from serve.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs, file_item
+from serve.frontend import (Event, _late_system_to_user, _parts_of, deepseek_effort_kwargs, effort_kwargs,
+                            file_item)
 from serve.structured import jsonschema_modules
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -142,10 +143,11 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict, keep_image=None) -> list[dict]:
+def input_messages(req: dict, keep_image=None, deepseek: bool = False) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages.  `keep_image(bytes)` -> the link of an earlier
     answer's image (an image_generation_call's result) kept on this server, so edit_image can take it; None: there is
-    no image model to keep it for."""
+    no image model to keep it for.  `deepseek` (a DSML template): keep mid-conversation system messages as system and
+    the call ids the template orders parallel results by."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -205,10 +207,15 @@ def input_messages(req: dict, keep_image=None) -> list[dict]:
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
             target = open_turn if open_turn is not None and not thinking else turn()
-            target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
-                                                        "_call_id": item.get("call_id")})
+            call = {"function": {"name": name, "arguments": args}, "_call_id": item.get("call_id")}
+            if deepseek and item.get("call_id") is not None:
+                call["id"] = item.get("call_id")
+            target.setdefault("tool_calls", []).append(call)
         elif kind in ("function_call_output", "custom_tool_call_output"):
-            messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")})
+            message = {"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")}
+            if deepseek and item.get("call_id") is not None:
+                message["tool_call_id"] = item.get("call_id")
+            messages.append(message)
             open_turn = None
             thinking.clear()
         elif kind == "image_generation_call":
@@ -229,11 +236,17 @@ def input_messages(req: dict, keep_image=None) -> list[dict]:
                         f"{url}).") if url else "The image is made and the user sees it."
             prompt = item.get("revised_prompt")
             target = open_turn if open_turn is not None and not thinking else turn()
-            target.setdefault("tool_calls", []).append({"function": {
+            call = {"function": {
                 "name": "edit_image" if item.get("action") == "edit" else "generate_image",
                 "arguments": {"prompt": prompt} if isinstance(prompt, str) and prompt else {}},
-                "_call_id": item.get("id")})
-            messages.append({"role": "tool", "content": text, "_call_id": item.get("id")})
+                "_call_id": item.get("id")}
+            if deepseek and item.get("id") is not None:
+                call["id"] = item.get("id")
+            target.setdefault("tool_calls", []).append(call)
+            message = {"role": "tool", "content": text, "_call_id": item.get("id")}
+            if deepseek and item.get("id") is not None:
+                message["tool_call_id"] = item.get("id")
+            messages.append(message)
             open_turn = None
             thinking.clear()
         elif isinstance(kind, str) and kind in HOSTED_ITEMS:
@@ -263,7 +276,7 @@ def input_messages(req: dict, keep_image=None) -> list[dict]:
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
-    return _late_system_to_user(messages)
+    return messages if deepseek else _late_system_to_user(messages)
 
 
 # OpenAI's hosted tools' input items, read back as text: who said it (the model's calls; the results a client sends)
@@ -715,12 +728,12 @@ def check_request(req: dict) -> None:
         raise ResponsesError("reasoning must be an object", "reasoning")
 
 
-def template_kwargs(req: dict, shared: dict) -> dict:
+def template_kwargs(req: dict, shared: dict, deepseek: bool = False) -> dict:
     effort = (req.get("reasoning") or {}).get("effort")
     if effort is None:
         effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
     try:
-        return effort_kwargs(effort)
+        return deepseek_effort_kwargs(effort) if deepseek else effort_kwargs(effort)
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
 
