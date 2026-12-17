@@ -11,6 +11,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 > Intel-only icpx through `XEMAYA_ALLOW_ICPX`; `setup.py` still follows the inherited policy below.
 > XeMaya's maintained documentation is English-only; Japanese originals of inherited guides remain upstream.
 > These distinctions do not establish that untested build modes or hardware pass.
+> XeMaya builds and deploys go only through the wrapper's `build.sh`; the strict build and deploy rules are in
+> [XeMaya's notes](xemaya/AGENTS.md#strict-build-and-deploy-rules).
 
 
 ## LOCAL.md: this machine's facts (read it first, keep it current)

@@ -35,38 +35,40 @@ goes there); the placeholders below (`<work>`, `<production>`, `<lease>`, `<mode
 
 | What | Where |
 |---|---|
-| Repo (branch `xemaya/main`, pushes to `origin main`) | `<work>/XeMaya` |
+| Repo (branch `xemaya/main`, pushes to `origin main`) | `<work>/xemaya/xemaya` (wrapper `<work>/xemaya`) |
 | Remotes | `origin` = Jumbomuffin777/XeMaya, `xestrata` = MistVVK/XeStrata, `strata` = Niko1221/Strata |
 | Maya reference | `<work>/ref/project-maya` |
 | llama.cpp reference graphs (read only) | `<maya-upstream>/llama.cpp-master-20261029/src/models/{deepseek41,deepseek4,glm5-next}.cpp` |
-| Builds | `<work>/build-icpx` (tests, no ggml), `<work>/build-engine` (the `strata` engine) |
-| Python venv for serve tests | `<work>/venv` |
-| Logs | `<work>/logs`, `<work>/*.log` |
+| Build and deploy | only `<work>/xemaya/build.sh`; build output `<work>/xemaya/xemaya/build-release/`, deploy `<work>/xemaya/current/` |
+| Python venv for serve tests | `<work>/xemaya/current/.venv` |
+| Logs | `<work>/xemaya/xemaya/build-release/*.log`, `<work>/xemaya/BUILD_INFO-build-release` |
 | Models | `<models>/ISTA-DASLab/` (DeepSeek, Qwen), `<models>/peasantsmith/GLM-5.3-Flash-Maya-GGUF/` (GLM) |
 | Prior Intel work and its lessons | `<maya-upstream>/README.md`, `native-port/AUDIT.md` |
 
 Access to the development host and where `gh` is authenticated: `LOCAL.md`.
 
+## Strict build and deploy rules
+
+- **Build and deploy only with `<work>/xemaya/build.sh`** (the wrapper). Never create or use other build folders
+  (`build-*`, `build-icpx`, `build-engine`, `build-xe`) or copy binaries into a deploy folder by hand.
+- **The clone `<work>/xemaya/xemaya` is always clean.** Keep it on `main` with no uncommitted or untracked changes
+  when building; commit work before running the script.
+- **`<work>/xemaya/current` is the production runtime folder** used by llama-swap and the launchers. Never edit it or
+  deploy to it from a dev branch or another clone; `build.sh` refuses that.
+- **Dev branches use path overrides, not new default folders:**
+  `XEMAYA_DIR=<dev clone> XEMAYA_BUILD_DIR=<dev build dir> XEMAYA_DEPLOY_DIR=<dev deploy dir> <work>/xemaya/build.sh`.
+
 ## Build and test
 
-```sh
-source /opt/intel/oneapi/setvars.sh --force
-# tests and kernels, no model
-cmake -S XeMaya -B build-icpx -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx \
-  -DSTRATA_LICENSE=contrib -DSTRATA_CUDA_ARCHS= -DSTRATA_HIP_ARCHS= -DSTRATA_ENABLE_XE=ON \
-  -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=ON
-# the engine: add -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_GGML_DIR=$PWD/XeMaya/third_party/main/llama.cpp (pinned 3cf03257)
-systemd-run --user --scope -q -p MemoryMax=28G -p MemorySwapMax=0 nice -n 19 ionice -c3 ninja -C build-engine -j4 strata
-```
+Build and deploy only through `<work>/xemaya/build.sh` (see the strict rules above). It runs `tools/xemaya/release.sh`
+from the commit, the host tests and the CPU-device parity tests; its logs are in `<work>/xemaya/xemaya/build-release/`.
 
-Kernel tests without a GPU: `ONEAPI_DEVICE_SELECTOR=opencl:cpu XEMAYA_CPU_DEVICE=1 ./glm5_parity`. The selector hides
-every GPU from SYCL, so nothing touches the leased cards. Tests that register host memory for device copies
+Kernel parity tests without a GPU: `<work>/xemaya/current/xemaya.sh selftest --cpu`. The selector hides every GPU
+from SYCL, so nothing touches the leased cards. Tests that register host memory for device copies
 (`elementwise_parity`) need Level Zero and run only on a GPU.
 
-The same for DeepSeek: `ONEAPI_DEVICE_SELECTOR=opencl:cpu XEMAYA_CPU_DEVICE=1 build-icpx/ds41_parity`. A real
-model's tensors: `build-icpx/ds41_manifest_test <any shard>`.
-
-Serve tests: `venv/bin/python -m pytest -q -p no:cacheprovider serve` (930 passed, 23 skipped after the ports).
+Serve tests: `<work>/xemaya/current/.venv/bin/python -m pytest -q -p no:cacheprovider serve` (930 passed, 23 skipped
+after the ports).
 Porting an upstream serve commit: `python3 <work>/conf.py show <commit>` prints its conflict hunks,
 `resolve <spec.json>` applies per-hunk choices (`ours`, `theirs`, `both`, or `{"text": ...}`), and `finish <commit>
 [tests]` runs the commit's tests plus the listed ones and commits only if they pass.
@@ -83,7 +85,7 @@ GLM serving pieces: the tokenizer folder `<work>/serve-glm/tok/tokenizer` (from
 checkpoint off. `tools/xemaya/engine_serve.py` drives a loaded engine with many requests (one load per window phase).
 
 Model headers without downloading: `tools/xemaya/gguf_inspect.py hf:OWNER/REPO/PATH.gguf`.
-Model shape as the engine reads it: `build-icpx/model_spec_test FILE.gguf`.
+Model shape as the engine reads it: the `model_spec_test` binary from the run's build directory.
 
 ## Conventions
 
