@@ -231,6 +231,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 1;
         bytes = 1;
         return true;
+    case 39:   // MXFP4: one E8M0 scale byte and 16 bytes of 4-bit E2M1 nibbles
+        elems = 32;
+        bytes = 17;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;

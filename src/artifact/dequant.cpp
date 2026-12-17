@@ -56,17 +56,19 @@ int main(int argc, char** argv) {
         // Q5_0 cross-check on the same 64-block window gguf-py is given, using the first Q5_0 tensor.
         for (const auto& t : g.tensors()) {
             if (t.type != 6 && t.type != 20 && t.type != 14 && t.type != 12 && t.type != 13 && t.type != 11 &&
-                t.type != 23)
+                t.type != 23 && t.type != 39)
                 continue;
             const uint8_t* base = g.tensor_data(t);
             const int bsz =
                 (t.type == 20)
                     ? 18
-                    : (t.type == 14
-                           ? 210
-                           : (t.type == 12
-                                  ? 144
-                                  : (t.type == 13 ? 176 : (t.type == 11 ? 110 : (t.type == 23 ? 136 : 22)))));
+                    : (t.type == 39
+                           ? 17
+                           : (t.type == 14
+                                  ? 210
+                                  : (t.type == 12
+                                         ? 144
+                                         : (t.type == 13 ? 176 : (t.type == 11 ? 110 : (t.type == 23 ? 136 : 22))))));
             const int nel =
                 (t.type == 14 || t.type == 12 || t.type == 13 || t.type == 11 || t.type == 23) ? 256 : 32;
             const uint64_t nb = t.elements() / (uint64_t)nel;
@@ -85,6 +87,8 @@ int main(int argc, char** argv) {
                     strata::dequantize_q3_K(base + b * bsz, out);
                 else if (t.type == 23)
                     strata::dequantize_iq4_xs(base + b * bsz, out);
+                else if (t.type == 39)
+                    strata::dequantize_mxfp4(base + b * bsz, out);
                 else
                     strata::dequantize_q5_0(base + b * bsz, out);
                 for (int j = 0; j < nel; ++j) {
@@ -107,6 +111,8 @@ int main(int argc, char** argv) {
                 strata::dequantize_q3_K(base, f8);
             else if (t.type == 23)
                 strata::dequantize_iq4_xs(base, f8);
+            else if (t.type == 39)
+                strata::dequantize_mxfp4(base, f8);
             else
                 strata::dequantize_q5_0(base, f8);
             std::printf("  REF first8:");

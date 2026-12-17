@@ -297,6 +297,33 @@ inline void dequantize_iq4_xs(const uint8_t* block, float* out) {
         qs += 16;
     }
 }
+// ---- MXFP4: 32 elements from a 17-byte block: `uint8_t e` (E8M0 scale), `uint8_t qs[16]` (4-bit codes).
+// Transcribed from ggml's dequantize_row_mxfp4 (ggml-quants.c) and GGML_E8M0_TO_FP32_HALF (ggml-impl.h),
+// with the doubled E2M1 codebook kvalues_fp4 copied from ggml-common.h. The scale is 2^(e-128) (half of
+// E8M0's 2^(e-127), since the codebook is doubled); e=0 is the 2^-128 subnormal, so the scale is built as
+// bits rather than with pow(). Low nibble is element j, high nibble is element j+16.
+static const int8_t kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+inline float e8m0_to_fp32_half(uint8_t x) {
+    uint32_t bits;
+    if (x < 2)
+        bits = 0x00200000u << x; // 2^-128 for 0, 2^-127 for 1 (subnormal)
+    else
+        bits = (uint32_t)(x - 1) << 23; // 2^(x-128)
+    float out;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+inline void dequantize_mxfp4(const uint8_t* block, float* out) {
+    const float d = e8m0_to_fp32_half(block[0]);
+    const uint8_t* qs = block + 1;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = d * (float)kvalues_mxfp4[qs[j] & 0x0F];
+        out[j + 16] = d * (float)kvalues_mxfp4[qs[j] >> 4];
+    }
+}
+
 // ---- element types
 inline void dequantize_f32(const uint8_t* p, float* out, int n) {
     std::memcpy(out, p, (size_t)n * 4);
