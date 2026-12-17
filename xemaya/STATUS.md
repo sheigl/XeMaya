@@ -11,6 +11,29 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-17: Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ3_S: first GPU load and benchmark
+
+- **What:** loaded and generated with deployed XeMaya 0.3.1 (commit `a0da3ac16`) on the two Arc Pro cards
+  (B65 blocks 0-19, B70 blocks 20-39; `--layer-split auto`) using the generated server config's flags
+  (`--max-context 32768 --spec 0 --mmap-experts --expert-cache auto`) through `tools/xemaya/engine_serve.py`
+  under `safety_guard.sh` and `systemd-run` (MemoryMax=100G, MemorySwapMax=0). The production ComfyUI and
+  Qwen4 Unbound services were unloaded through llama-swap with the owner's permission before the run and remain
+  unloaded.
+- **Checked / measured** (one process load, two greedy requests, two cards):
+  - Load: 43.1 s; layer split B65 0-19 / B70 20-39; Q6_K Engram table 150.21 GiB `mmap`; expert tier 1720
+    slots on B65 (24.84 GiB) + 1520 slots on B70 (24.75 GiB), 15 CPU workers per stage.
+  - Short chat prompt (12 tokens, 1214 template, thinking off): prompt 41.96 s (0.3 tok/s), TTFT 41.96 s;
+    10 generated tokens in 18.70 s (0.48 tok/s); expert hits 1274/2160 (59.0%); file reads 55,145 MB; output
+    coherent ("Hello! How can I help you today?").
+  - Reference 576-token prompt (`ds41-576.ids`, 16 new tokens): prompt 90.87 s (6.3 tok/s), TTFT 90.92 s;
+    16 generated tokens in 5.22 s (2.87 tok/s); expert hits 2734/3600 (75.9%); file reads 192,572 MB; output
+    coherent (code completion).
+  - Safety: `safety_guard.sh` exit 0; no kernel NETDEV WATCHDOG, xe reset, OOM or AER messages; GPUs released
+    after exit (226 MiB used each); llama-swap `/running` empty.
+- **Limits:** one cold-ish run on one host state, not a controlled benchmark; prompt times are drive/page-cache
+  bound on the 423.6 GB file; no multi-request/parallel, tool-calling-with-model or reload measurement;
+  production llama-swap config still points its 1214 route at the Strata/llama.cpp launcher.
+
 ## 2026-12-17: Unsloth DeepSeek-V4.1-Flash-1214 (UD-IQ3_S): MXFP4 experts, 1214 prompt format and catalog (no GPU run)
 
 - **What:** support for the Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ3_S file (8 shards, 423.6 GB; metadata-only shard 1,
@@ -49,10 +72,10 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   `stylelint`, `eslint` and `tidy` are not installed; clang-tidy was skipped (no `build/free/compile_commands.json`)
   and `license_class.py` was skipped (upstream tag `v0.2.8` not fetched); the gitleaks lines in the lint log are
   missing-binary notices, not secrets.
-- **Unverified:** any GPU run of this file or the new MXFP4 expert kernels (no GPU run this pass); full-model load and
-  serving, speed, and GPU quantized behaviour remain unverified.
+- **Unverified (at that pass):** any GPU run of this file or the new MXFP4 expert kernels (no GPU run in that
+  pass); the first GPU load and benchmark are recorded in the section above.
 - **Limits:** `effort_position: "end"` is not DeepSeek-aware (the default `start` is used); vision and DSpark are
-  excluded; production llama-swap config was untouched; final merge/deploy pending.
+  excluded; production llama-swap config was untouched; final merge/deploy completed at `a0da3ac16`.
 
 ## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
 
