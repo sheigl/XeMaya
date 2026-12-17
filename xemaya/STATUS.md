@@ -38,7 +38,10 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   `ready: true`, Engram shard 8 type Q6_K (256 x 768,022,850), no missing expert kernels, generated config
   `arch`/args verified, tokenizer extracted with `tokenizer.json`/`vocab.json`/`chat_template.jinja`, official 1214
   golden prompts 1 and 5 byte-exact on the fixture and the pack template (S3 quality check), effort/mid-system/DSML
-  probes pass.
+  probes pass. Final S5 run on `c73a62902`: serve pytest 1007 passed, 24 skipped, 7012 subtests and tools test
+  modules 320 passed, 6 skipped, 366 subtests; with the real Unsloth files the generated config and extracted
+  tokenizer resolve, the extracted `chat_template.jinja` bytes equal the GGUF template, golden 1214 cases 1 and 5
+  render byte-exact and tokenize (548 and 74 tokens) with round-trip; lint tools were unavailable, GPU unverified.
 - **Unverified:** any GPU run of this file or the new MXFP4 expert kernels (no GPU lease or run this pass); full-model
   load and serving, speed, and GPU quantized behaviour remain unverified.
 
