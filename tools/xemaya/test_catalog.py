@@ -21,8 +21,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import catalog  # noqa: E402
 
-TYPES = {"F32": 0, "F16": 1, "Q4_0": 2, "Q5_1": 7, "Q8_0": 8, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "IQ2_XXS": 16,
-         "IQ1_S": 19, "IQ4_NL": 20, "IQ4_XS": 23, "IQ1_M": 29, "BF16": 30, "MXFP4": 39}
+TYPES = {"F32": 0, "F16": 1, "Q4_0": 2, "Q5_1": 7, "Q8_0": 8, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14,
+         "IQ2_XXS": 16, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29, "BF16": 30,
+         "MXFP4": 39}
 
 
 def _str(s):
@@ -95,12 +96,19 @@ class GpuExpertRule(unittest.TestCase):
         self.assertTrue(catalog.gpu_expert_supported(TYPES["IQ1_S"], TYPES["IQ1_S"], 5120, 2304, TYPES["IQ1_S"]))
         self.assertTrue(catalog.gpu_expert_supported(TYPES["IQ1_S"], TYPES["IQ2_XXS"], 5120, 2304))
 
+    def test_mxfp4_experts_are_supported(self):   # Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ3_S routed experts
+        self.assertTrue(catalog.gpu_expert_supported(TYPES["MXFP4"], TYPES["MXFP4"], 5120, 2304))
+        self.assertTrue(catalog.gpu_expert_supported(TYPES["MXFP4"], TYPES["MXFP4"], 5120, 2304, TYPES["MXFP4"]))
+        for g in ("Q3_K", "IQ2_S", "IQ3_XXS"):
+            self.assertTrue(catalog.gpu_expert_supported(TYPES[g], TYPES["MXFP4"], 5120, 2304), g)
+            self.assertTrue(catalog.gpu_expert_supported(TYPES[g], TYPES["MXFP4"], 5120, 2304, TYPES[g]), g)
+
     def test_types_without_a_kernel_are_refused(self):
         self.assertFalse(catalog.gpu_expert_supported(TYPES["IQ4_NL"], TYPES["Q8_0"], 2048, 512))   # IQ4_NL gate/up
         self.assertFalse(catalog.gpu_expert_supported(TYPES["Q5_1"], TYPES["Q8_0"], 2048, 512))     # Q5_1 gate/up
-        self.assertFalse(catalog.gpu_expert_supported(TYPES["Q4_K"], TYPES["MXFP4"], 2048, 512))    # MXFP4 down
         self.assertFalse(catalog.gpu_expert_supported(TYPES["BF16"], TYPES["Q8_0"], 2048, 512))     # BF16 one side
         self.assertFalse(catalog.gpu_expert_supported(TYPES["Q4_K"], TYPES["Q8_0"], 2000, 512))     # not 256-wide
+        self.assertFalse(catalog.gpu_expert_supported(TYPES["MXFP4"], TYPES["MXFP4"], 5120, 2308))  # n_ff not 32-wide
 
 
 class Describe(unittest.TestCase):
@@ -120,18 +128,29 @@ class Describe(unittest.TestCase):
         f = self.root / "m" / "M-00001-of-00001.gguf"
         write_gguf(f, {"general.architecture": "deepseek41", "deepseek41.block_count": 2,
                        "deepseek41.embedding_length": 2048},
-                   experts(0, "Q4_K", "Q4_K", "MXFP4") + experts(1, "Q5_1", "Q5_1", "Q8_0"))
+                   experts(0, "Q4_K", "Q4_K", "BF16") + experts(1, "Q5_1", "Q5_1", "Q8_0"))
         d = self.describe(f)
         self.assertFalse(d["ready"])
         msg = " ".join(d["missing"])
         self.assertIn("2 MoE layers", msg)
-        self.assertIn("down MXFP4", msg)
+        self.assertIn("down BF16", msg)
         self.assertIn("gate Q5_1", msg)
 
     def test_iq1_s_experts_are_ready(self):
         f = self.root / "m" / "M-00001-of-00001.gguf"
         write_gguf(f, {"general.architecture": "deepseek41", "deepseek41.block_count": 1,
                        "deepseek41.embedding_length": 5120}, experts(0, "IQ1_S", "IQ1_S", "IQ1_S", 5120, 2304, 384))
+        d = self.describe(f)
+        self.assertTrue(d["ready"], d["missing"])
+
+    def test_mxfp4_experts_are_ready(self):
+        f = self.root / "m" / "M-00001-of-00001.gguf"
+        write_gguf(f, {"general.architecture": "deepseek41", "deepseek41.block_count": 4,
+                       "deepseek41.embedding_length": 5120},
+                   experts(0, "MXFP4", "MXFP4", "MXFP4", 5120, 2304, 384)
+                   + experts(1, "Q3_K", "Q3_K", "MXFP4", 5120, 2304, 384)
+                   + experts(2, "IQ2_S", "IQ2_S", "MXFP4", 5120, 2304, 384)
+                   + experts(3, "IQ3_XXS", "IQ3_XXS", "MXFP4", 5120, 2304, 384))
         d = self.describe(f)
         self.assertTrue(d["ready"], d["missing"])
 

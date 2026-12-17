@@ -160,13 +160,13 @@ def type_id(name):
 # The engine's GPU expert kernels, as strata::kernels::native_expert_supported (src/kernels/xe/iq_kernels.cpp) answers
 # it: the engine refuses a layer it has no kernel for at load ("no expert kernel for MoE layer N's types"), so the
 # catalog does not call such a file ready (#3).  Keep the two in step; test_catalog.py pins the cases.
-_IN_IQ_GEMM = {16, 17, 18, 19, 20, 21, 22, 23, 29, 42} | set(range(144, 150))
+_IN_IQ_GEMM = {16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 42} | set(range(144, 150))
 _GU_OTHER = {12, 13, 14, 8, 6, 2, 3, 10, 11}
-_DOWN = {20, 23, 42, 6, 7, 8, 2, 3, 14, 10, 11, 12, 13, 16, 17, 18, 21, 22, 29, 19} | set(range(144, 150))
+_DOWN = {20, 23, 39, 42, 6, 7, 8, 2, 3, 14, 10, 11, 12, 13, 16, 17, 18, 21, 22, 29, 19} | set(range(144, 150))
 
 
 def _qk(t):
-    return 32 if t in (20, 6, 7, 8, 2, 3) else 64 if t == 42 else 128 if 144 <= t <= 149 else 256
+    return 32 if t in (20, 39, 6, 7, 8, 2, 3) else 64 if t == 42 else 128 if 144 <= t <= 149 else 256
 
 
 def gpu_expert_supported(gu, d, n_embd, n_ff, up=-1):

@@ -63,16 +63,21 @@ host_tests=(gguf_split_test gguf_reader_test model_spec_test segment_link_test s
             suffix_drafter_test controller_test draft_policy_test conv_cache_test conversation_cache_test
             logit_bias_test batch_groups_test)
 parity=(glm5_parity ds41_parity minimax_parity)
-ninja -C "$work/build" -j"$jobs" strata strata-device "${parity[@]}" "${host_tests[@]}" > "$out/build.log" 2>&1 \
-  || { tail -40 "$out/build.log"; exit 1; }
+# native_expert_parity is one binary with synthetic CTest entries: build the target, run the MXFP4 expert checks
+expert_parity_target=native_expert_parity
+expert_parity_tests=(native_expert_parity_mxfp4_mxfp4_5120x2304 native_expert_parity_q3_K_mxfp4_5120x2304
+                     native_expert_parity_iq2_s_mxfp4_5120x2304 native_expert_parity_iq3_xxs_mxfp4_5120x2304)
+ninja -C "$work/build" -j"$jobs" strata strata-device "${parity[@]}" "$expert_parity_target" "${host_tests[@]}" \
+  > "$out/build.log" 2>&1 || { tail -40 "$out/build.log"; exit 1; }
 
 echo "== tests (no GPU is opened: SYCL sees the OpenCL CPU device alone)"
-rx="^($(IFS='|'; echo "${host_tests[*]}|${parity[*]}"))\$"
+rx="^($(IFS='|'; echo "${host_tests[*]}|${parity[*]}|${expert_parity_tests[*]}"))\$"
 ONEAPI_DEVICE_SELECTOR=opencl:cpu XEMAYA_CPU_DEVICE=1 ctest --test-dir "$work/build" -R "$rx" -j2 --output-on-failure \
   > "$out/tests.log" 2>&1 || { tail -40 "$out/tests.log"; exit 1; }
 tail -3 "$out/tests.log"
 ran=$(grep -c "Passed" "$out/tests.log")
-[ "$ran" -eq $((${#host_tests[@]} + ${#parity[@]})) ] || { echo "ran $ran tests, not all of the list" >&2; exit 1; }
+expected=$((${#host_tests[@]} + ${#parity[@]} + ${#expert_parity_tests[@]}))
+[ "$ran" -eq "$expected" ] || { echo "ran $ran tests, not all of the list" >&2; exit 1; }
 
 echo "== the folder"
 dst=$work/$name

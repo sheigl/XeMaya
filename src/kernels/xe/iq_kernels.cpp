@@ -81,6 +81,17 @@ using xe::dp4a;
 using namespace iq_bits;
 
 inline float low_half(const ggml_half2& ds) { return (float) ds[0]; }
+// MXFP4's E8M0 block scale as ggml's GGML_E8M0_TO_FP32_HALF (ggml_e8m0_to_fp32_half): 2^(e - 128), the halved scale
+// that compensates the doubled E2M1 codebook kvalues_mxfp4 (llama.cpp 279ba5e94, ggml-impl.h).
+inline float e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = x < 2 ? 0x00200000u << x : (uint32_t) (x - 1) << 23;
+    return sycl::bit_cast<float>(bits);
+}
+// llama.cpp's get_int_b1 (vecdotq.cuh): the 4-byte word at index i32 of x, which MXFP4's 17-byte blocks keep unaligned.
+inline int get_int_b1(const void* x, int i32) {
+    const uint8_t* p = (const uint8_t*) x + 4 * i32;
+    return (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+}
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
 // Each dot is split into `load` (everything that depends only on the weights: the grid words, the sign masks, the
@@ -419,6 +430,42 @@ template<> struct Split<20> {   // IQ4_NL
     // block's two calls have the same scale, so a call is a lane's own fma and no lanes exchange sums (the CPU's rows
     // add the 8 lanes as cheaply)
     static constexpr int kGroup = 1;
+    static float apply(const W& r, const block_q8_1* bq8_1, int iqs) {
+        float c;
+        int s;
+        parts(r, bq8_1, iqs, c, s);
+        return c * (float) s;
+    }
+};
+
+// MXFP4 (GGUF type 39; Unsloth's UD-IQ3_S routed experts): llama.cpp's vec_dot_mxfp4_q8_1 (ggml/src/ggml-cuda/
+// vecdotq.cuh, commit 279ba5e94, VDR_MXFP4_Q8_1_MMVQ = 2; MIT, see the file header). A 17-byte block is 32 values
+// (`e` plus 16 nibble bytes) with two calls: iqs 0 or 2 picks two 4-byte words of qs (get_int_b1 at word index
+// iqs + l), low nibbles are values j and high nibbles j + 16, through get_int_from_table_16 with the doubled E2M1
+// codebook kvalues_mxfp4; d = 2^(e - 128) (E8M0 half) times the activation's q8_1 scale.
+template<> struct Split<39> {   // MXFP4
+    struct W { Int2 v[2]; float d; };
+    static W load(const void* vbq, int kbx, int iqs) {
+        const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+        W r{};
+        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_mxfp4);
+        r.d = e8m0_to_fp32_half(bq4->e);
+        return r;
+    }
+    static void parts(const W& r, const block_q8_1* bq8_1, int iqs, float& c, int& s) {
+        const int* q8 = (const int*) bq8_1->qs + iqs;
+        int sumi = 0;
+        for (int l = 0; l < 2; ++l) {
+            sumi = dp4a(r.v[l].x, q8[l + 0], sumi);
+            sumi = dp4a(r.v[l].y, q8[l + 4], sumi);
+        }
+        s = sumi;
+        c = r.d * low_half(bq8_1->ds);
+    }
+    // the two calls of a 32-value block share its one weight scale and q8_1 block scale: their integer sums add
+    // before the scale (kGroup 2, as the framework's groups)
+    static constexpr bool kParts = true;
+    static constexpr int kGroup = 2;
     static float apply(const W& r, const block_q8_1* bq8_1, int iqs) {
         float c;
         int s;
@@ -904,6 +951,7 @@ template<> struct Fmt<16> : FmtOf<16, (int) sizeof(block_iq2_xxs), 256, 8, 2> {}
 template<> struct Fmt<17> : FmtOf<17, (int) sizeof(block_iq2_xs), 256, 8, 2> {};
 template<> struct Fmt<18> : FmtOf<18, (int) sizeof(block_iq3_xxs), 256, 8, 2> {};
 template<> struct Fmt<20> : FmtOf<20, (int) sizeof(block_iq4_nl), 32, 2, 2> {};
+template<> struct Fmt<39> : FmtOf<39, (int) sizeof(block_mxfp4), 32, 2, 2> {};
 template<> struct Fmt<21> : FmtOf<21, (int) sizeof(block_iq3_s), 256, 8, 2> {};
 template<> struct Fmt<22> : FmtOf<22, (int) sizeof(block_iq2_s), 256, 8, 2> {};
 template<> struct Fmt<23> : FmtOf<23, (int) sizeof(block_iq4_xs), 256, 8, 4> {};
@@ -1557,6 +1605,24 @@ void dq_iq4_nl(const void* vx, int64_t ibs, const Out& o, int tid) {
     o.template put<4>(y, lo);
     o.template put<4>(y + 16, hi);
 }
+// MXFP4 (GGUF type 39): llama.cpp's dequantize_mxfp4 (ggml/src/ggml-cuda/dequantize.cuh, commit 279ba5e94): one
+// 256-value piece is 8 blocks of 32 (17 bytes: an E8M0 scale and 16 nibble bytes). Four neighbouring work-items
+// share a block, as dq_iq4_nl: tid % 4 picks the 4-byte chunk of qs, tid / 4 the block.
+template<typename Out>
+void dq_mxfp4(const void* vx, int64_t ibs, const Out& o, int tid) {
+    const block_mxfp4* x = (const block_mxfp4*) vx + ibs * (QK_K / QK_MXFP4);
+    const int il = tid % 4, ib = tid / 4;
+    const int y = 32 * ib + 4 * il;
+    const uint8_t* q4 = x[ib].qs + 4 * il;
+    const float d = e8m0_to_fp32_half(x[ib].e);
+    float lo[4], hi[4];
+    for (int j = 0; j < 4; ++j) {
+        lo[j] = d * (float) kvalues_mxfp4[q4[j] & 0xf];
+        hi[j] = d * (float) kvalues_mxfp4[q4[j] >> 4];
+    }
+    o.template put<4>(y, lo);
+    o.template put<4>(y + 16, hi);
+}
 // Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
 template<typename Out>
 void dq_q3_k(const void* vx, int64_t ibs, const Out& o, int tid) {
@@ -1818,6 +1884,7 @@ inline void dq_dispatch(int ty, const void* vx, int64_t ibs, const Out& o, int t
         case 17: dq_iq2_xs(vx, ibs, o, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, o, tid); break;
         case 20: dq_iq4_nl(vx, ibs, o, tid); break;
+        case 39: dq_mxfp4(vx, ibs, o, tid); break;
         case 21: dq_iq3_s(vx, ibs, o, tid); break;
         case 22: dq_iq2_s(vx, ibs, o, tid); break;
         case 29: dq_iq1_m(vx, ibs, o, tid); break;
@@ -1895,6 +1962,7 @@ inline void dq_one(const void* vx, int64_t ibs, const Out& o, int tid) {
     else if constexpr (TYPE == 17) dq_iq2_xs(vx, ibs, o, tid);
     else if constexpr (TYPE == 18) dq_iq3_xxs(vx, ibs, o, tid);
     else if constexpr (TYPE == 20) dq_iq4_nl(vx, ibs, o, tid);
+    else if constexpr (TYPE == 39) dq_mxfp4(vx, ibs, o, tid);
     else if constexpr (TYPE == 21) dq_iq3_s(vx, ibs, o, tid);
     else if constexpr (TYPE == 22) dq_iq2_s(vx, ibs, o, tid);
     else if constexpr (TYPE == 23) dq_iq4_xs(vx, ibs, o, tid);
@@ -2042,8 +2110,8 @@ sycl::event launch_iq_gemm(sycl::queue& q, const sycl::half* X, const IqGemmPtrs
 // the formats iq_gemm_grouped_f16 dequantizes into its tile (dq_one); the K-quants and Q5_1 / Q8_0 take the fp16
 // dequant and xmx_gemm_grouped instead
 bool in_iq_gemm(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 ||
-           is_tq(t);
+    return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 39 ||
+           t == 42 || is_tq(t);
 }
 bool is_iq(int t) {
     return in_iq_gemm(t) || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 6 || t == 7 || t == 8 || t == 2 ||
@@ -2065,6 +2133,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
+        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
@@ -2216,6 +2285,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         case 17: e = launch_mmvq<17>(q, W, rb, X, y, n_in, n_out, ncols); break;
         case 18: e = launch_mmvq<18>(q, W, rb, X, y, n_in, n_out, ncols); break;
         case 20: e = launch_mmvq<20>(q, W, rb, X, y, n_in, n_out, ncols); break;
+        case 39: e = launch_mmvq<39>(q, W, rb, X, y, n_in, n_out, ncols); break;
         case 21: e = launch_mmvq<21>(q, W, rb, X, y, n_in, n_out, ncols); break;
         case 22: e = launch_mmvq<22>(q, W, rb, X, y, n_in, n_out, ncols); break;
         case 23: e = launch_mmvq<23>(q, W, rb, X, y, n_in, n_out, ncols); break;
@@ -2324,6 +2394,7 @@ void iq_gemm_grouped_f16(int t, const uint16_t* X, const void* const* W, int64_t
         case 17: e = launch_iq_gemm<17>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 18: e = launch_iq_gemm<18>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 20: e = launch_iq_gemm<20>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 39: e = launch_iq_gemm<39>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 21: e = launch_iq_gemm<21>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 22: e = launch_iq_gemm<22>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 23: e = launch_iq_gemm<23>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
@@ -2351,12 +2422,13 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     const bool gu = in_iq_gemm(gu_type) ? gu_type != 20
                                         : gu_type == 12 || gu_type == 13 || gu_type == 14 || gu_type == 8 ||
                                           gu_type == 6 || gu_type == 2 || gu_type == 3 || gu_type == 10 || gu_type == 11;
-    const bool d = d_type == 20 || d_type == 23 || d_type == 42 || d_type == 6 || d_type == 7 || d_type == 8 ||
-                   d_type == 2 || d_type == 3 || d_type == 14 || d_type == 10 || d_type == 11 || d_type == 12 ||
-                   d_type == 13 || d_type == 16 || d_type == 17 || d_type == 18 || d_type == 21 || d_type == 22 ||
-                   d_type == 29 || d_type == 19 || is_tq(d_type);
+    const bool d = d_type == 20 || d_type == 23 || d_type == 39 || d_type == 42 || d_type == 6 || d_type == 7 ||
+                   d_type == 8 || d_type == 2 || d_type == 3 || d_type == 14 || d_type == 10 || d_type == 11 ||
+                   d_type == 12 || d_type == 13 || d_type == 16 || d_type == 17 || d_type == 18 || d_type == 21 ||
+                   d_type == 22 || d_type == 29 || d_type == 19 || is_tq(d_type);
     const auto qk = [](int t) {
-        return t == 20 || t == 6 || t == 7 || t == 8 || t == 2 || t == 3 ? 32 : t == 42 ? 64 : is_tq(t) ? 128 : 256;
+        return t == 20 || t == 39 || t == 6 || t == 7 || t == 8 || t == 2 || t == 3 ? 32 : t == 42 ? 64 :
+               is_tq(t) ? 128 : 256;
     };
     return gu && d && n_embd > 0 && n_ff > 0 && n_embd % qk(gu_type) == 0 && n_ff % qk(d_type) == 0 &&
            n_embd % 256 == 0;   // the dequantizers write whole 256-value pieces of a gate/up row
@@ -2437,6 +2509,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 17: launch_native_gu<17, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
             case 18: launch_native_gu<18, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
             case 21: launch_native_gu<21, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
+            case 39: launch_native_gu<39, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
             case 22: launch_native_gu<22, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
             case 23: launch_native_gu<23, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
             case 29: launch_native_gu<29, GU_LPR>(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part); break;
@@ -2535,6 +2608,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // XeMaya (#3): IQ1_S down rows (DeepSeek-V4.1-Flash GSQ-RCO IQ1_M keeps most routed experts in IQ1_S, gate, up
         // and down); the format's dot (Split<19>) and its dequantizer were there for the gate/up rows and the prompt
         case 19: e = launch_native_down<19, down_lpr<19>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        // MXFP4 down rows (Unsloth UD-IQ3_S's routed experts)
+        case 39: e = launch_native_down<39, down_lpr<39>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         // the trellis types (Gyro)
         case 144: e = launch_native_down<144, down_lpr<144>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 145: e = launch_native_down<145, down_lpr<145>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
