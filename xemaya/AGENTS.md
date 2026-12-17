@@ -36,7 +36,8 @@ goes there); the placeholders below (`<work>`, `<production>`, `<lease>`, `<mode
 | What | Where |
 |---|---|
 | Repo (branch `xemaya/main`, pushes to `origin main`) | `<work>/xemaya/xemaya` (wrapper `<work>/xemaya`) |
-| Remotes | `origin` = Jumbomuffin777/XeMaya, `xestrata` = MistVVK/XeStrata, `strata` = Niko1221/Strata |
+| Remotes | `origin` = sheigl/XeMaya (fork, pushes here), `upstream` = Jumbomuffin777/XeMaya |
+| Wrapper repo | sheigl/xemaya-workspace (separate git repo for the base folder; this clone is its own repo) |
 | Maya reference | `<work>/ref/project-maya` |
 | llama.cpp reference graphs (read only) | `<maya-upstream>/llama.cpp-master-20261029/src/models/{deepseek41,deepseek4,glm5-next}.cpp` |
 | Build and deploy | only `<work>/xemaya/build.sh`; build output `<work>/xemaya/xemaya/build-release/`, deploy `<work>/xemaya/current/` |
