@@ -274,6 +274,7 @@ class Describe(unittest.TestCase):
         args = d["engine_args"]
         self.assertEqual(args, ["--model", str(first), "--mtp-gguf", str(mtp), "--mtp-depth", "2",
                                 "--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16",
+                                "--lookup", "3", "--chunk", "2048", "--vram-reserve-gb", "0.15",
                                 "--promote", "3", "--expert-profile", "off"])
         cfg = catalog.server_config(d, self.engine)
         self.assertEqual(cfg["exe"], str(exe))      # the standalone engine beside engine/strata, not strata itself
@@ -295,6 +296,7 @@ class Describe(unittest.TestCase):
         self.assertEqual(d["engine_args"], ["--model", str(first), "--mtp-gguf", str(mtp), "--mtp-depth", "2",
                                             "--mmproj", str(proj),
                                             "--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16",
+                                            "--lookup", "3", "--chunk", "2048", "--vram-reserve-gb", "0.15",
                                             "--promote", "3", "--expert-profile", "off"])
 
     def test_nemochonk_without_an_mmproj_file_has_no_vision_or_arg(self):
@@ -326,7 +328,8 @@ class Describe(unittest.TestCase):
         self.assertTrue(d["ready"], d["missing"])
         self.assertIsNone(d["mtp"]["selected"])
         self.assertEqual(d["engine_args"], ["--model", str(first), "--gpus", "2", "--gpu-ids", "0,1",
-                                            "--ctx", "262144", "--kv", "bf16", "--promote", "3",
+                                            "--ctx", "262144", "--kv", "bf16", "--lookup", "3",
+                                            "--chunk", "2048", "--vram-reserve-gb", "0.15", "--promote", "3",
                                             "--expert-profile", "off"])
 
     def test_nemochonk_mtp_head_in_the_same_folder_is_found(self):
