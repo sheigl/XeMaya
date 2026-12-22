@@ -71,9 +71,10 @@ Four upstream mainline commits (the N1 audit's whole take list; no other mainlin
 and one verify-only fix land in five files, each change marked `XeMaya:` in the file. A sixth
 vendored upstream file is XeMaya's own build project (item 6 below), a seventh carries a
 XeMaya-only kernel change (item 7 below, tuning story T3), item 8 below (P3 promote-arena
-hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, and item 9 below
-(F1 prefix reuse across image turns) changes `nc_main.cpp`, a new differing file, so the count
-of differing files is now eight. Those eight files are therefore under LGPL-3.0-or-later
+hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, item 9 below
+(F1 prefix reuse across image turns) changes `nc_main.cpp`, a new differing file, and item 10
+below (F4 GPU mmproj gate margin) changes `nc_mmproj.hpp`, another new differing file, so the
+count of differing files is now nine. Those nine files are therefore under LGPL-3.0-or-later
 AND MIT (see `REUSE.toml`); every other vendored
 file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
 
@@ -187,6 +188,21 @@ file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception n
    `b28d3f708` archive the differing files are now eight: the five cherry-pick files, the root
    `CMakeLists.txt`, `nc_mxfp4_xmx_sycl.cpp`, and `nc_main.cpp` (`UPSTREAM.md` is the other new
    XeMaya file).
+10. `engine/src/nemochonk/nc_mmproj.hpp` -- F4 GPU mmproj gate margin (2026-12-22, XeMaya-only,
+   no upstream commit; a new differing file -- this header carried no `XeMaya:` marker before):
+   the SYCL-path free-VRAM gate declined the GPU encode when
+   `free_b < gpu_need + (256ULL << 20)`. At 100% VRAM residency -- where the shipped route runs
+   -- measured free is only ~357 MiB, while this image size needs ~265 MiB (1456x924, including
+   the ~180 MiB `N*N` fp32 scores buffer), so the 256 MiB margin alone forced the ~87 s CPU
+   encode (F3 evidence). The margin is now 64 MiB: it still guards misc live allocations
+   (265 + 64 = 329 < 357 passes; larger images still decline when truly insufficient), and a
+   failed temporary allocation below still falls back to the CPU path, so a smaller margin
+   cannot turn a decline into a crash -- the worst case is the previous CPU behaviour. No env
+   override; the `mem_ok` structure is unchanged. (The other `(256ULL << 20)` in
+   `nc_engine_sycl.cpp` is the BF16 opportunistic-cache keep budget, a different gate, left
+   unchanged.) Against the `b28d3f708` archive the differing files are now nine: the five
+   cherry-pick files, the root `CMakeLists.txt`, `nc_mxfp4_xmx_sycl.cpp`, `nc_main.cpp`, and
+   `nc_mmproj.hpp` (`UPSTREAM.md` is the other new XeMaya file).
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 

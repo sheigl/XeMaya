@@ -423,7 +423,12 @@ public:
             std::fprintf(stderr, "[mmproj] GPU path need %.1f MiB, free %.1f MiB (total %.1f MiB)\n",
                          (double)gpu_need / (1024.0 * 1024.0),
                          (double)free_b / (1024.0 * 1024.0), (double)total_b / (1024.0 * 1024.0));
-        if (mem_ok && free_b < gpu_need + (256ULL << 20)) {
+        // XeMaya: F4 margin 256MiB -> 64MiB. The margin guards misc live
+        // allocations; at 100% residency free (~357MiB measured) exceeded
+        // need (~265MiB for 1456x924) yet 256MiB declined the GPU path.
+        // Alloc failures below still fall back to CPU, so a smaller margin
+        // cannot turn a decline into a crash -- worst case is the CPU path.
+        if (mem_ok && free_b < gpu_need + (64ULL << 20)) {
             cublasDestroy(cublas);
             err.clear();
             return encode_cpu(img, dst_w, dst_h, out_bf16, out_tokens, err);
