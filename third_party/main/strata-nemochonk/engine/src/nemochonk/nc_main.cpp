@@ -482,7 +482,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     img_token_total += img_toks[ii];
                 }
-                if (!enc_ok) continue;
+                if (!enc_ok) {
+                    // XeMaya: F1-Q1: invariant -- prev_expanded may only describe a turn whose
+                    // prefill completed and whose checkpoints were not subsequently overwritten
+                    // by a partial turn. Encoding precedes reuse_prefix, so engine state should
+                    // be untouched here; invalidate defensively so an aborted image turn can
+                    // never leave prev claiming provenance it cannot prove cheaply.
+                    have_prev_expanded = false;
+                    continue;
+                }
                 // XeMaya: F1: build the expanded sequence mirroring exactly what the piece loop
                 // forwards: text ids, and per [IMG] placeholder img_toks sentinel copies followed
                 // by [IMG_END] (13), which the engine forwards as its own token (without it the
@@ -679,7 +687,18 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::fflush(stdout);
                 }
             }
-            if (prefill_err) continue;
+            if (prefill_err) {
+                // XeMaya: F1-Q1: a failed prefill may already have saved in-piece boundary
+                // checkpoints (span-start / after-[IMG_END] here, the split checkpoint on the
+                // text path), divergently erasing the previous turn's later checkpoints.
+                // prev_expanded then no longer describes engine state: sentinel-blind matching
+                // (-2 == -2) could resume THIS turn's image embeddings for a later prompt that
+                // is identical to prev -- a silent wrong-image answer. Invalidate prev; do NOT
+                // record the failed prompt as prev (spans never forwarded would falsely claim
+                // provenance). Next turn gets reuse limit 0 -> full prefill.
+                have_prev_expanded = false;
+                continue;
+            }
 
             const double pp_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
@@ -694,6 +713,18 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 if (has_images) { prev_expanded = expanded; prev_spans = cur_spans; }
                 else { prev_expanded = ids; prev_spans.clear(); }
                 have_prev_expanded = true;
+            } else {
+                // XeMaya: F1-Q1: a STOPped prefill is routine in production (client cancel;
+                // serve sends STOP, incl. mid-PP). In-piece boundary checkpoints saved before
+                // the stop (span-start / after-[IMG_END]) may already have divergently erased
+                // the previous turn's later checkpoints, so prev_expanded -- still describing
+                // that previous turn -- no longer describes engine state. A later prompt
+                // identical to prev would then compute a reuse limit through the span and
+                // sentinel-blind matching (-2 == -2) could resume this stopped turn's image
+                // embeddings: a silent wrong-image answer. Invalidate prev; do NOT record the
+                // stopped prompt as prev (spans never forwarded would falsely claim
+                // provenance). Next turn gets reuse limit 0 -> full prefill.
+                have_prev_expanded = false;
             }
             if (stopped_prefill) {
                 std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d\n", total_prompt_tokens, pp_ms, reused);
