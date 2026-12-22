@@ -104,6 +104,14 @@ struct NcPlacementSummary {
 };
 
 
+// XeMaya: F1: dedicated sentinel recorded in active/KV token arrays for positions
+// forwarded from pre-projected embeddings, where no token id exists. -1 remains the
+// "gap / never written" marker and is never a valid checkpoint token; -2 is valid
+// iff active==physical at that position. Callers passing -2 sequences to
+// reuse_prefix must guarantee the underlying embeddings are identical (the --serve
+// loop does so via per-image keys); the engine cannot tell two embedding spans apart.
+inline constexpr int kNcEmbedTokenSentinel = -2;
+
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
 // prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
 struct NcPrefixKvTracker {
@@ -129,7 +137,8 @@ struct NcPrefixKvTracker {
         }
         const size_t overlap_end = std::min(w1, kv_tokens.size());
         for (size_t i = w0; i < overlap_end; ++i) {
-            const int new_tok = token_ids ? token_ids[i - w0] : -1;
+            // XeMaya: F1: embedding forwards (token_ids == nullptr) record the -2 sentinel, not -1.
+            const int new_tok = token_ids ? token_ids[i - w0] : kNcEmbedTokenSentinel;
             if (new_tok < 0 || kv_tokens[i] != new_tok) {
                 diverged = true;
                 break;
@@ -142,7 +151,7 @@ struct NcPrefixKvTracker {
                 if (diverged) return true;
                 const size_t chk_end = std::min(w1, (size_t)c.pos);
                 for (size_t i = w0; i < chk_end; ++i) {
-                    const int new_tok = token_ids ? token_ids[i - w0] : -1;
+                    const int new_tok = token_ids ? token_ids[i - w0] : kNcEmbedTokenSentinel;
                     if (new_tok < 0 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
                 }
                 return false;
@@ -153,7 +162,7 @@ struct NcPrefixKvTracker {
             kv_tokens.resize(w1, -1);
         }
         for (int j = 0; j < T; ++j) {
-            kv_tokens[w0 + (size_t)j] = token_ids ? token_ids[j] : -1;
+            kv_tokens[w0 + (size_t)j] = token_ids ? token_ids[j] : kNcEmbedTokenSentinel;  // XeMaya: F1
         }
     }
 
@@ -210,7 +219,9 @@ struct NcPrefixKvTracker {
         if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
         if ((int)kv_tokens.size() < cp.pos) return false;
         for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
+            // XeMaya: F1: -2 (embedding sentinel) is valid iff physical KV records -2 too; -1 gaps still reject.
+            const int t = cp.tokens[(size_t)i];
+            if ((t < 0 && t != kNcEmbedTokenSentinel) || kv_tokens[(size_t)i] != t) return false;
         }
         if (mtp_loaded) {
             if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;

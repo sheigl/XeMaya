@@ -1045,6 +1045,7 @@ struct NcEngine::Impl {
             suffix_synced_len = 0;
         }
         for (size_t i = suffix_synced_len; i < committed.size(); ++i) {
+            // XeMaya: F1: the -2 embedding sentinel is skipped here by the >= 0 test, exactly as -1 was.
             if (committed[i] >= 0) suffix_drafter->append((int32_t)committed[i]);
         }
         suffix_synced_len = committed.size();
@@ -5061,7 +5062,8 @@ bool NcEngine::save_prefix_checkpoint() {
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
     for (int i = 0; i < cur_pos_; ++i) {
         int t = active_tokens_[(size_t)i];
-        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
+        // XeMaya: F1: -2 (embedding sentinel) is valid iff physical KV records -2 too; -1 gaps still reject.
+        if ((t < 0 && t != kNcEmbedTokenSentinel) || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
     }
     if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
         return false;
@@ -5166,8 +5168,10 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
         bool match = true;
         for (int i = 0; i < cur_pos_; ++i) {
-            if (active_tokens_[(size_t)i] < 0 ||
-                active_tokens_[(size_t)i] != token_ids[i] ||
+            // XeMaya: F1: -2 sentinel matches only an identical -2 in the candidate (serve loop guarantees span identity).
+            const int at = active_tokens_[(size_t)i];
+            if ((at < 0 && at != kNcEmbedTokenSentinel) ||
+                at != token_ids[i] ||
                 impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) {
                 match = false;
                 break;
@@ -5632,7 +5636,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
-            active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
+            // XeMaya: F1: embedding forwards record the -2 sentinel (was -1), matching on_trunk_write's KV record.
+            active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : kNcEmbedTokenSentinel);
         }
 
         if (is_last_chunk) {

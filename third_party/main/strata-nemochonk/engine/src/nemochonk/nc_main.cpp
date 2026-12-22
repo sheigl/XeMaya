@@ -292,6 +292,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         sq.cv.notify_all();
     });
 
+    // XeMaya: F1: previous turn's expanded sequence (each [IMG] placeholder expanded to img_toks
+    // sentinel copies followed by [IMG_END]) plus per-placeholder image keys/tok counts, kept
+    // across turns (like img_cache below) to compute a safe reuse limit for image turns.
+    // Updated after each successful prefill; reuse_prefix itself verifies against engine state.
+    struct PrevSpan { int start; int toks; std::string ikey; };
+    std::vector<int> prev_expanded;
+    std::vector<PrevSpan> prev_spans;
+    bool have_prev_expanded = false;
+
     for (;;) {
         ServeCmd cmd;
         {
@@ -389,6 +398,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int reused = 0;
             std::vector<std::vector<uint16_t>> img_embs;
             std::vector<int> img_toks;
+            std::vector<std::string> img_keys;        // XeMaya: F1: per-image cache key (ikey), prompt order
+            std::vector<int> expanded;                // XeMaya: F1: expanded prompt (image branch only)
+            std::vector<PrevSpan> cur_spans;          // XeMaya: F1: this turn's embedding spans in `expanded`
             int img_token_total = 0;
             if (has_images) {
                 if (!eng.has_mmproj()) {
@@ -404,7 +416,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::fflush(stdout);
                     continue;
                 }
-                eng.reset_state();
+                // XeMaya: F1: no reset_state() here anymore: reuse_prefix below decides, and
+                // resets itself when nothing matches. Encoding does not touch trunk KV/GDP state.
                 img_embs.resize(images.size());
                 img_toks.assign(images.size(), 0);
                 // Repeated pictures (a chat history resends the same image each turn): cache their embeddings.
@@ -449,6 +462,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 bool enc_ok = true;
                 for (size_t ii = 0; ii < images.size(); ++ii) {
                     const std::string ikey = cache_key(images[ii]);
+                    img_keys.push_back(ikey);  // XeMaya: F1
                     auto hit = img_cache.find(ikey);
                     if (hit != img_cache.end()) {
                         hit->second.last_use = ++img_cache_clock;
@@ -469,6 +483,59 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     img_token_total += img_toks[ii];
                 }
                 if (!enc_ok) continue;
+                // XeMaya: F1: build the expanded sequence mirroring exactly what the piece loop
+                // forwards: text ids, and per [IMG] placeholder img_toks sentinel copies followed
+                // by [IMG_END] (13), which the engine forwards as its own token (without it the
+                // sequence would not compare equal to the engine's active_tokens_ after a span).
+                expanded.reserve(ids.size() + (size_t)img_token_total + images.size());
+                {
+                    size_t img_i = 0;
+                    for (int id : ids) {
+                        if (id == 10 && img_i < images.size()) {  // [IMG] placeholder
+                            cur_spans.push_back({(int)expanded.size(), img_toks[img_i], img_keys[img_i]});
+                            expanded.insert(expanded.end(), (size_t)img_toks[img_i], kNcEmbedTokenSentinel);
+                            expanded.push_back(13);  // [IMG_END]
+                            ++img_i;
+                        } else {
+                            expanded.push_back(id);
+                        }
+                    }
+                }
+                // XeMaya: F1: safe reuse limit = longest common prefix of the expanded sequences,
+                // capped at the first placeholder whose ikey/toks changed (sentinel equality alone
+                // cannot prove identical embeddings) and clamped out of the middle of any span.
+                int reuse_limit = 0;
+                if (have_prev_expanded) {
+                    const size_t lcp_n = std::min(prev_expanded.size(), expanded.size());
+                    while ((size_t)reuse_limit < lcp_n &&
+                           prev_expanded[(size_t)reuse_limit] == expanded[(size_t)reuse_limit])
+                        ++reuse_limit;
+                    for (size_t j = 0; j < cur_spans.size(); ++j) {
+                        const auto& cs = cur_spans[j];
+                        if (j >= prev_spans.size() ||
+                            prev_spans[j].ikey != cs.ikey || prev_spans[j].toks != cs.toks) {
+                            reuse_limit = std::min(reuse_limit, cs.start);
+                            break;
+                        }
+                        if (reuse_limit > cs.start && reuse_limit < cs.start + cs.toks) {
+                            reuse_limit = cs.start;
+                            break;
+                        }
+                    }
+                }
+                // reuse_prefix caps reuse at prompt_len-1 (leaving >=1 token to forward); pass
+                // limit+1 so it may reuse exactly reuse_limit, never beyond it, on either path.
+                const int reuse_prompt_len = std::min((int)expanded.size(), reuse_limit + 1);
+                reused = eng.reuse_prefix(expanded.data(), reuse_prompt_len, err);
+                if (reused < 0) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (reused > 0) {
+                    std::printf("RESUME %d\n", reused);
+                    std::fflush(stdout);
+                }
             } else {
                 reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
                 if (reused < 0) {
@@ -497,39 +564,68 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             eng.reset_stats();
             auto t0 = std::chrono::steady_clock::now();
             if (has_images) {
-                struct Piece { int kind; int start; int len; int img; };
+                // XeMaya: F1: pieces carry their expanded start so the loop can begin at the
+                // reuse point: fully reused pieces are skipped, a starting text run is trimmed,
+                // and an embedding span is only ever started at its span start (the reuse limit
+                // is clamped to span boundaries; a mid-span start is forwarded as the remaining
+                // sub-span defensively, which the clamping makes unreachable here).
+                struct Piece { int kind; int start; int len; int img; int exp_start; };
                 std::vector<Piece> pieces;
                 int run_start = -1;
+                int run_exp_start = 0;
+                int exp_pos = 0;
                 size_t img_i = 0;
                 for (int i = 0; i < (int)ids.size(); ++i) {
                     if (ids[(size_t)i] == 10 && img_i < images.size()) {  // [IMG] placeholder
                         if (run_start >= 0) {
-                            pieces.push_back({0, run_start, i - run_start, -1});
+                            pieces.push_back({0, run_start, i - run_start, -1, run_exp_start});
                             run_start = -1;
                         }
-                        pieces.push_back({1, 0, 0, (int)img_i});
-                        pieces.push_back({2, 13, 1, -1});  // [IMG_END]
+                        pieces.push_back({1, 0, 0, (int)img_i, exp_pos});
+                        exp_pos += img_toks[img_i];
+                        pieces.push_back({2, 13, 1, -1, exp_pos});  // [IMG_END]
+                        exp_pos += 1;
                         img_i++;
-                    } else if (run_start < 0) {
-                        run_start = i;
+                    } else {
+                        if (run_start < 0) { run_start = i; run_exp_start = exp_pos; }
+                        ++exp_pos;
                     }
                 }
-                if (run_start >= 0) pieces.push_back({0, run_start, (int)ids.size() - run_start, -1});
-                int done_tokens = 0;
+                if (run_start >= 0) pieces.push_back({0, run_start, (int)ids.size() - run_start, -1, run_exp_start});
+                int done_tokens = reused;  // PP counts include the reused prefix, like the text path
                 for (size_t pi = 0; pi < pieces.size(); ++pi) {
                     if (is_stopped()) { stopped_prefill = true; break; }
+                    const Piece& pc = pieces[pi];
+                    const int exp_len = (pc.kind == 1) ? img_toks[(size_t)pc.img] : pc.len;
+                    if (pc.exp_start + exp_len <= reused) continue;  // fully reused
                     const bool is_last = (pi + 1 == pieces.size());
                     const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                     int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                    const Piece& pc = pieces[pi];
+                    int fwd_start = pc.start;
+                    int fwd_len = pc.len;
+                    int emb_off = 0;
+                    if (pc.exp_start < reused) {
+                        const int skip = reused - pc.exp_start;
+                        if (pc.kind == 0) { fwd_start += skip; fwd_len -= skip; }
+                        else if (pc.kind == 1) { emb_off = skip; }
+                        else continue;  // len-1 piece cannot be partial (handled above)
+                    }
+                    // XeMaya: F1: boundary checkpoints at span starts and just after [IMG_END],
+                    // so a later turn can resume at a changed image (span start) or reuse the
+                    // span even when trailing prompt tokens diverge (after [IMG_END]).
+                    if (pc.kind == 1 && emb_off == 0 && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint();
+                    }
                     bool ok = true;
+                    int fwd_done = fwd_len;
                     if (pc.kind == 0) {
-                        ok = eng.forward_tokens(ids.data() + pc.start, pc.len, want_logits,
+                        ok = eng.forward_tokens(ids.data() + fwd_start, fwd_len, want_logits,
                                                 want_logits ? &logits : nullptr, greedy_ptr, err);
                     } else if (pc.kind == 1) {
-                        ok = eng.forward_embeddings_bf16(img_embs[(size_t)pc.img].data(),
-                                                         img_toks[(size_t)pc.img],
-                                                         false, nullptr, nullptr, err);
+                        fwd_done = exp_len - emb_off;
+                        ok = eng.forward_embeddings_bf16(
+                            img_embs[(size_t)pc.img].data() + (size_t)emb_off * (size_t)cfg.dim,
+                            fwd_done, false, nullptr, nullptr, err);
                     } else {
                         const int end_tok = pc.start;
                         ok = eng.forward_tokens(&end_tok, 1, want_logits,
@@ -541,7 +637,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         prefill_err = true;
                         break;
                     }
-                    done_tokens += (pc.kind == 1) ? img_toks[(size_t)pc.img] : pc.len;
+                    if (pc.kind == 2 && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint();  // XeMaya: F1: after-[IMG_END] boundary
+                    }
+                    done_tokens += fwd_done;
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
                     const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)done_tokens * 1000.0 / cur_pp_ms) : 0.0;
@@ -585,8 +684,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             const double pp_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
 
-            if (!has_images && !stopped_prefill && eng.cur_pos() >= 16) {
+            // XeMaya: F1: checkpoint after image prefill too (sentinel validation now passes it);
+            // stopped prefills still save nothing.
+            if (!stopped_prefill && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
+            }
+            if (!stopped_prefill) {
+                // XeMaya: F1: remember this turn's expanded prompt for the next turn's reuse limit.
+                if (has_images) { prev_expanded = expanded; prev_spans = cur_spans; }
+                else { prev_expanded = ids; prev_spans.clear(); }
+                have_prev_expanded = true;
             }
             if (stopped_prefill) {
                 std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d\n", total_prompt_tokens, pp_ms, reused);
@@ -685,7 +792,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (!has_images && gen_cnt > 0 && eng.cur_pos() >= 16) {
+            // XeMaya: F1: post-decode checkpoint for image turns too (same validation as prefill).
+            if (gen_cnt > 0 && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();

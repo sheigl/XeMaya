@@ -70,9 +70,10 @@ engine links; upstream's five-TU library also serves the main engine, which is n
 Four upstream mainline commits (the N1 audit's whole take list; no other mainline commit is taken)
 and one verify-only fix land in five files, each change marked `XeMaya:` in the file. A sixth
 vendored upstream file is XeMaya's own build project (item 6 below), a seventh carries a
-XeMaya-only kernel change (item 7 below, tuning story T3), and item 8 below (P3 promote-arena
-hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, so the count of
-differing files is unchanged at seven. Those seven files are therefore under LGPL-3.0-or-later
+XeMaya-only kernel change (item 7 below, tuning story T3), item 8 below (P3 promote-arena
+hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, and item 9 below
+(F1 prefix reuse across image turns) changes `nc_main.cpp`, a new differing file, so the count
+of differing files is now eight. Those eight files are therefore under LGPL-3.0-or-later
 AND MIT (see `REUSE.toml`); every other vendored
 file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
 
@@ -150,6 +151,42 @@ file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception n
    skip path, the fallback is logged with `what()`, and the load continues (clean error
    only if the skip-path arena itself fails, or in elastic mode where no skip path
    exists). Catalog `--promote 3` default is unchanged.
+9. `engine/src/nemochonk/nc_engine.hpp` + `engine/src/nemochonk/sycl/nc_engine_sycl.cpp` (both
+   already counted above) and `engine/src/nemochonk/nc_main.cpp` (the eighth differing file) --
+   F1 prefix reuse across image turns (2026-12-22, XeMaya-only, no upstream commit): an image
+   turn used to save no checkpoint (the `!has_images` guards, and engine-side rejection of the
+   `-1`s recorded for embedding forwards), so the next turn re-prefilled the whole history.
+   Embedding forwards now record a dedicated sentinel, `kNcEmbedTokenSentinel` (`-2`, in
+   `nc_engine.hpp`), in both `active_tokens_` and the physical KV token map (`on_trunk_write`'s
+   nullptr path); `-1` remains the never-written/gap marker (resizes still fill `-1`).
+   `save_prefix_checkpoint`, `checkpoint_valid` and the `reuse_prefix` fast path accept a `-2`
+   position iff active==physical==candidate there, and still reject `-1` gaps and mismatches;
+   `find_best_checkpoint_idx` needed no change (plain token equality, now with `-2` on both
+   sides). The suffix drafter skips `-2` through its existing `>= 0` test, as it did `-1`.
+   In `nc_main.cpp`'s `--serve` loop the image branch no longer resets unconditionally: it
+   builds the expanded sequence the piece loop actually forwards (text ids; per `[IMG]`
+   placeholder, `img_toks` sentinel copies followed by the `[IMG_END]` token 13 the engine
+   forwards as its own token), computes a safe reuse limit against the previous turn's expanded
+   sequence (tracked across turns alongside `img_cache`): longest common prefix, capped at the
+   first placeholder whose image key (`ikey`, the existing cache key) or tok count changed --
+   sentinel equality alone cannot prove identical embeddings -- and clamped out of the middle
+   of any embedding span. It calls `reuse_prefix(expanded, min(expanded.size(), limit+1))`
+   (its `prompt_len-1` cap leaves >=1 token to forward, and caps both the fast path and the
+   checkpoint search at the limit) and the piece loop skips fully reused pieces / trims a
+   starting text run. Checkpoints are saved at span starts and just after `[IMG_END]` during
+   image prefill (the text path's mid-prefill split checkpoint is the precedent), after image
+   prefill and after image-turn decode (both `!has_images` guards removed; stopped prefills
+   still save nothing). MTP semantics: MTP KV is populated only on token forwards, so
+   `mtp.pos` stays compacted across embedding spans; a restored checkpoint restores exactly
+   that compacted `mtp_pos`/token prefix, so drafts after a restored image prefix may accept
+   less (the embeddings were never in MTP KV), while speculative verification keeps the output
+   exact. `use_mtp` remains disabled during image turns. Callers passing sentinel sequences to
+   `reuse_prefix` must guarantee identical embeddings per span (the serve loop's ikey/toks
+   guard); the separate `--port` HTTP path passes unexpanded prompt ids, so it never matches a
+   sentinel checkpoint and keeps its previous behaviour (not in F1's scope). Against the
+   `b28d3f708` archive the differing files are now eight: the five cherry-pick files, the root
+   `CMakeLists.txt`, `nc_mxfp4_xmx_sycl.cpp`, and `nc_main.cpp` (`UPSTREAM.md` is the other new
+   XeMaya file).
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 
